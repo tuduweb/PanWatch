@@ -28,6 +28,7 @@ from src.web.api import (
     chat,
     local_skills,
     mcp,
+    backtest,
 )
 from src.web.api import factors
 from src.web.api import health
@@ -177,6 +178,12 @@ app.include_router(
     local_skills.router,
     prefix="/api/local-skills",
     tags=["local-skills"],
+    dependencies=protected,
+)
+app.include_router(
+    backtest.router,
+    prefix="/api/backtest",
+    tags=["backtest"],
     dependencies=protected,
 )
 

@@ -1824,6 +1824,65 @@ WHERE status IS NULL OR TRIM(status) = ''
     )
 
 
+def _m126_backtest_runs_table(conn: Connection) -> None:
+    """回测运行记录表:BacktestRun,存储反事实推演结果。"""
+    if _has_table(conn, "backtest_runs"):
+        return
+    conn.execute(
+        text(
+            """
+CREATE TABLE backtest_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  source_type TEXT NOT NULL,
+  source_id INTEGER,
+  stock_symbol TEXT NOT NULL,
+  stock_market TEXT NOT NULL DEFAULT 'CN',
+  stock_name TEXT DEFAULT '',
+  security_type TEXT NOT NULL DEFAULT 'stock',
+  signal_date TEXT NOT NULL,
+  entry_price REAL,
+  stop_loss REAL,
+  target_price REAL,
+  holding_days INTEGER DEFAULT 10,
+  initial_capital REAL DEFAULT 1000000.0,
+  cash_per_trade REAL DEFAULT 100000.0,
+  cf_mode TEXT DEFAULT 'hold_cash',
+  bt_entry_date TEXT,
+  bt_entry_price REAL,
+  bt_exit_date TEXT,
+  bt_exit_price REAL,
+  bt_quantity INTEGER,
+  bt_pnl REAL,
+  bt_pnl_pct REAL,
+  bt_fees REAL,
+  bt_exit_reason TEXT,
+  bt_holding_bars INTEGER,
+  cf_holding_days INTEGER,
+  cf_current_price REAL,
+  cf_return_pct REAL,
+  cf_pnl REAL,
+  delta_pnl REAL,
+  decision TEXT,
+  status TEXT DEFAULT 'completed',
+  error TEXT DEFAULT '',
+  params TEXT DEFAULT '{}',
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+)
+"""
+        )
+    )
+    _create_index_if_missing(
+        conn,
+        "ix_backtest_symbol_market",
+        "CREATE INDEX ix_backtest_symbol_market ON backtest_runs(stock_symbol, stock_market)",
+    )
+    _create_index_if_missing(
+        conn,
+        "ix_backtest_source",
+        "CREATE INDEX ix_backtest_source ON backtest_runs(source_type, source_id)",
+    )
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(101, "agent_config_kind_and_visibility", _m101_agent_config_kind),
     Migration(102, "backfill_agent_kind_data", _m102_backfill_agent_kind),
@@ -1850,6 +1909,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(123, "stock_security_type", _m123_stock_security_type),
     Migration(124, "paper_trading_security_type", _m124_paper_trading_security_type),
     Migration(125, "position_status_closed", _m125_position_status_closed),
+    Migration(126, "backtest_runs_table", _m126_backtest_runs_table),
 )
 
 

@@ -1115,6 +1115,65 @@ class PaperTradingTrade(Base):
     meta = Column(JSON, default={})
 
 
+class BacktestRun(Base):
+    """回测运行记录"""
+
+    __tablename__ = "backtest_runs"
+    __table_args__ = (
+        Index("ix_backtest_symbol_market", "stock_symbol", "stock_market"),
+        Index("ix_backtest_source", "source_type", "source_id"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    # 来源：paper_trading_trade / position_trade / strategy_signal / manual
+    source_type = Column(String, nullable=False)  # "trade" | "signal" | "position_trade" | "manual"
+    source_id = Column(Integer, nullable=True)    # 对应的 trade/signal ID
+
+    # 标的信息
+    stock_symbol = Column(String, nullable=False)
+    stock_market = Column(String, nullable=False, default="CN")
+    stock_name = Column(String, default="")
+    security_type = Column(String, nullable=False, server_default="stock")  # stock/etf/index
+
+    # 回测参数
+    signal_date = Column(String, nullable=False)       # 信号日 YYYY-MM-DD
+    entry_price = Column(Float, nullable=True)          # None=次日开盘价
+    stop_loss = Column(Float, nullable=True)
+    target_price = Column(Float, nullable=True)
+    holding_days = Column(Integer, default=10)
+    initial_capital = Column(Float, default=1_000_000.0)
+    cash_per_trade = Column(Float, default=100_000.0)
+    cf_mode = Column(String, default="hold_cash")      # "hold_cash" | "hold_stock"
+
+    # 回测结果（做了这笔交易）
+    bt_entry_date = Column(String, nullable=True)
+    bt_entry_price = Column(Float, nullable=True)
+    bt_exit_date = Column(String, nullable=True)
+    bt_exit_price = Column(Float, nullable=True)
+    bt_quantity = Column(Integer, nullable=True)
+    bt_pnl = Column(Float, nullable=True)
+    bt_pnl_pct = Column(Float, nullable=True)
+    bt_fees = Column(Float, nullable=True)
+    bt_exit_reason = Column(String, nullable=True)  # stop_loss/target/expire/eod
+    bt_holding_bars = Column(Integer, nullable=True)
+
+    # 反事实结果
+    cf_holding_days = Column(Integer, nullable=True)
+    cf_current_price = Column(Float, nullable=True)
+    cf_return_pct = Column(Float, nullable=True)
+    cf_pnl = Column(Float, nullable=True)
+
+    # 对比结论
+    delta_pnl = Column(Float, nullable=True)            # 做了 vs 没做的盈亏差
+    decision = Column(String, nullable=True)            # "correct" | "wrong" | "neutral"
+
+    # 元数据
+    status = Column(String, default="completed")  # pending/completed/failed
+    error = Column(String, default="")
+    params = Column(JSON, default={})
+    created_at = Column(DateTime, server_default=func.now())
+
+
 class ChatConversation(Base):
     """AI 对话会话"""
 
