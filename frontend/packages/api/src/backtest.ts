@@ -78,6 +78,50 @@ export interface BatchBacktestResult {
   errors: Array<{ source_type: string; source_id: number; error: string }>
 }
 
+// ── 持仓快照回测 ────────────────────────────────────────────────
+
+export interface SnapshotPnlPosition {
+  symbol: string
+  market: string
+  stock_name: string
+  quantity: number
+  cost_price: number
+  current_price: number | null
+  market_value: number | null
+  invested_amount: number
+  pnl: number | null
+  pnl_pct: number | null
+  account_name: string
+}
+
+export interface SnapshotResult {
+  snapshot_date: string
+  total_cost: number
+  total_market_value: number | null
+  total_pnl: number | null
+  total_pnl_pct: number | null
+  position_count: number
+  positions: SnapshotPnlPosition[]
+  warning?: string
+  error?: string
+}
+
+export interface SnapshotComparison {
+  best_date: string
+  best_pnl_pct: number | null
+  worst_date: string
+  worst_pnl_pct: number | null
+  delta_pnl_pct: number
+  delta_pnl: number
+}
+
+export interface SnapshotBacktestResult {
+  ok: boolean
+  error?: string
+  snapshots: SnapshotResult[]
+  comparison: SnapshotComparison | {}
+}
+
 // ── API Functions ──────────────────────────────────────────────────
 
 export const backtestApi = {
@@ -158,5 +202,17 @@ export const backtestApi = {
     fetchAPI<BatchBacktestResult>('/backtest/batch', {
       method: 'POST',
       body: JSON.stringify(params),
+    }),
+
+  /** 持仓快照回测：重建 N 个日期的持仓快照，计算持有至今收益，多线对比 */
+  backtestSnapshot: (params: {
+    dates: string[]
+    account_id?: number | null
+    source?: string  // "position" | "trade_record" | "both"
+  }) =>
+    fetchAPI<SnapshotBacktestResult>('/backtest/snapshot', {
+      method: 'POST',
+      body: JSON.stringify(params),
+      timeoutMs: 120000,  // 可能需要拉多个日期的行情
     }),
 }

@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react'
 import { Routes, Route, NavLink, useLocation, Navigate } from 'react-router-dom'
-import { TrendingUp, Bot, ScrollText, Settings, List, Database, Clock, LayoutDashboard, Github, BellRing, Sparkles, Activity, Star, Wand2, Plug, FlaskConical } from 'lucide-react'
+import { TrendingUp, Bot, ScrollText, Settings, List, Database, Clock, LayoutDashboard, Github, BellRing, Sparkles, Activity, Star, Wand2, Plug, FlaskConical, Receipt } from 'lucide-react'
 import { useTheme } from '@/hooks/use-theme'
 import { appApi, fetchAPI, isAuthenticated } from '@panwatch/api'
 import DashboardPage from '@/pages/Dashboard'
@@ -17,6 +17,7 @@ import SkillsPage from '@/pages/Skills'
 import LoginPage from '@/pages/Login'
 import MCPPage from '@/pages/MCP'
 import BacktestPage from '@/pages/Backtest'
+import TradeRecordsPage from '@/pages/TradeRecords'
 import LogsModal from '@panwatch/biz-ui/components/logs-modal'
 import AmbientBackground from '@panwatch/biz-ui/components/AmbientBackground'
 import ChatWidget from '@/components/ChatWidget'
@@ -32,6 +33,7 @@ const navItems = [
   { to: '/opportunities', icon: Sparkles, label: '机会' },
   { to: '/paper-trading', icon: Activity, label: '模拟盘' },
   { to: '/backtest', icon: FlaskConical, label: '回测' },
+  { to: '/trades', icon: Receipt, label: '交易记录' },
   { to: '/alerts', icon: BellRing, label: '提醒' },
   { to: '/agents', icon: Bot, label: 'Agent' },
   { to: '/skills', icon: Wand2, label: 'Skill' },
@@ -271,6 +273,7 @@ function App() {
           <Route path="/history" element={<HistoryPage />} />
           <Route path="/paper-trading" element={<PaperTradingPage />} />
           <Route path="/backtest" element={<BacktestPage />} />
+          <Route path="/trades" element={<TradeRecordsPage />} />
           <Route path="/alerts" element={<PriceAlertsPage />} />
           <Route path="/datasources" element={<DataSourcesPage />} />
           <Route path="/mcp" element={<MCPPage />} />

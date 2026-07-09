@@ -1,10 +1,12 @@
 import { useEffect, useState, useCallback } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import { FlaskConical, Play, TrendingUp, TrendingDown, Minus, RefreshCw } from 'lucide-react'
+import { FlaskConical, Play, TrendingUp, TrendingDown, Minus, RefreshCw, Plus, X, ChevronDown, ChevronRight } from 'lucide-react'
 import {
   backtestApi,
   type BacktestResult,
   type BacktestRunItem,
+  type SnapshotBacktestResult,
+  type SnapshotResult,
   paperTradingApi,
   type PaperTradingTradeItem,
 } from '@panwatch/api'
@@ -370,10 +372,213 @@ function HistoryTab() {
   )
 }
 
+// ── Tab: 持仓快照回测 ──────────────────────────────────────────────
+
+function SnapshotBacktestTab() {
+  const { toast } = useToast()
+  const [dates, setDates] = useState<string[]>([])
+  const [newDate, setNewDate] = useState('')
+  const [source, setSource] = useState<string>('both')
+  const [loading, setLoading] = useState(false)
+  const [result, setResult] = useState<SnapshotBacktestResult | null>(null)
+  const [expandedDate, setExpandedDate] = useState<string | null>(null)
+
+  const addDate = () => {
+    if (!newDate) return
+    if (dates.includes(newDate)) {
+      toast('该日期已添加', 'error')
+      return
+    }
+    setDates(prev => [...prev, newDate].sort())
+    setNewDate('')
+  }
+
+  const removeDate = (d: string) => {
+    setDates(prev => prev.filter(x => x !== d))
+  }
+
+  const handleRun = async () => {
+    if (dates.length === 0) {
+      toast('请至少添加一个日期', 'error')
+      return
+    }
+    setLoading(true)
+    setResult(null)
+    try {
+      const r = await backtestApi.backtestSnapshot({
+        dates,
+        account_id: null,
+        source,
+      })
+      setResult(r)
+      toast('快照回测完成', 'success')
+    } catch (e: any) {
+      toast('快照回测失败: ' + e.message, 'error')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  return (
+    <div className="space-y-4">
+      {/* 参数配置 */}
+      <div className="card p-4 space-y-3">
+        {/* 日期列表 */}
+        <div>
+          <label className="text-xs text-muted-foreground font-medium">选择对比日期（N 个）</label>
+          <div className="flex items-center gap-2 mt-1">
+            <input
+              type="date"
+              className="text-sm rounded border border-border bg-background px-2 py-1.5 flex-1"
+              value={newDate}
+              onChange={e => setNewDate(e.target.value)}
+              onKeyDown={e => { if (e.key === 'Enter') addDate() }}
+            />
+            <Button size="sm" variant="outline" className="h-8 text-xs" onClick={addDate}>
+              <Plus className="w-3 h-3 mr-1" /> 添加
+            </Button>
+          </div>
+          {dates.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 mt-2">
+              {dates.map(d => (
+                <span key={d} className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs bg-primary/10 text-primary">
+                  {d}
+                  <button onClick={() => removeDate(d)} className="hover:text-destructive">
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* 数据源 */}
+        <div className="flex items-center gap-4">
+          <div className="flex items-center gap-2">
+            <label className="text-xs text-muted-foreground">数据源：</label>
+            <select
+              className="text-xs rounded border border-border bg-background px-2 py-1"
+              value={source}
+              onChange={e => setSource(e.target.value)}
+            >
+              <option value="both">两者合并</option>
+              <option value="position">实盘持仓</option>
+              <option value="trade_record">交易记录</option>
+            </select>
+          </div>
+        </div>
+
+        <Button className="w-full" disabled={loading || dates.length === 0} onClick={handleRun}>
+          {loading ? '回测中…' : <><Play className="w-3.5 h-3.5 mr-1" /> 执行快照回测</>}
+        </Button>
+      </div>
+
+      {/* 结果 */}
+      {result && result.snapshots && result.snapshots.length > 0 && (
+        <div className="space-y-3">
+          {/* 对比摘要 */}
+          {result.comparison && 'best_date' in result.comparison && (
+            <div className="card p-4">
+              <div className="text-sm font-medium mb-2">📊 多线对比</div>
+              <div className="grid grid-cols-3 gap-3">
+                <div className="text-center">
+                  <div className="text-xs text-muted-foreground">最佳日期</div>
+                  <div className="text-sm font-semibold text-emerald-500">{(result.comparison as any).best_date}</div>
+                  <PnlPctText value={(result.comparison as any).best_pnl_pct} />
+                </div>
+                <div className="text-center">
+                  <div className="text-xs text-muted-foreground">最差日期</div>
+                  <div className="text-sm font-semibold text-rose-500">{(result.comparison as any).worst_date}</div>
+                  <PnlPctText value={(result.comparison as any).worst_pnl_pct} />
+                </div>
+                <div className="text-center">
+                  <div className="text-xs text-muted-foreground">差异</div>
+                  <PnlPctText value={(result.comparison as any).delta_pnl_pct} />
+                  <div className="text-xs text-muted-foreground">
+                    {formatCurrency((result.comparison as any).delta_pnl)}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* 每个日期的结果 */}
+          {result.snapshots.map((snap: SnapshotResult) => (
+            <div key={snap.snapshot_date} className="card p-4 space-y-2">
+              {/* 日期头部 */}
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <span className="text-sm font-medium">{snap.snapshot_date}</span>
+                  <span className="text-xs text-muted-foreground">{snap.position_count} 只</span>
+                  {snap.warning && <span className="text-xs text-yellow-600">⚠ {snap.warning}</span>}
+                  {snap.error && <span className="text-xs text-red-600">✗ {snap.error}</span>}
+                </div>
+                <div className="flex items-center gap-3 text-sm">
+                  <span className="text-muted-foreground">成本: <span className="font-mono">{formatCurrency(snap.total_cost)}</span></span>
+                  {snap.total_market_value != null && (
+                    <span className="text-muted-foreground">市值: <span className="font-mono">{formatCurrency(snap.total_market_value)}</span></span>
+                  )}
+                  <PnlText value={snap.total_pnl} />
+                  {snap.total_pnl_pct != null && <PnlPctText value={snap.total_pnl_pct} />}
+                </div>
+              </div>
+
+              {/* 持仓明细（可展开） */}
+              {snap.positions.length > 0 && (
+                <div>
+                  <button
+                    className="flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
+                    onClick={() => setExpandedDate(expandedDate === snap.snapshot_date ? null : snap.snapshot_date)}
+                  >
+                    {expandedDate === snap.snapshot_date ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
+                    持仓明细
+                  </button>
+                  {expandedDate === snap.snapshot_date && (
+                    <table className="w-full text-xs mt-1">
+                      <thead>
+                        <tr className="border-b text-muted-foreground">
+                          <th className="px-2 py-1 text-left">股票</th>
+                          <th className="px-2 py-1 text-right">数量</th>
+                          <th className="px-2 py-1 text-right">成本</th>
+                          <th className="px-2 py-1 text-right">现价</th>
+                          <th className="px-2 py-1 text-right">市值</th>
+                          <th className="px-2 py-1 text-right">盈亏</th>
+                          <th className="px-2 py-1 text-right">收益率</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {snap.positions.map((p, i) => (
+                          <tr key={i} className="border-b border-border/30">
+                            <td className="px-2 py-1">
+                              <span className="font-medium">{p.stock_name || p.symbol}</span>
+                              <span className="text-muted-foreground ml-1">{p.symbol}.{p.market}</span>
+                            </td>
+                            <td className="px-2 py-1 text-right font-mono">{p.quantity}</td>
+                            <td className="px-2 py-1 text-right font-mono">{p.cost_price.toFixed(2)}</td>
+                            <td className="px-2 py-1 text-right font-mono">{p.current_price?.toFixed(2) ?? '--'}</td>
+                            <td className="px-2 py-1 text-right font-mono">{p.market_value != null ? formatCurrency(p.market_value) : '--'}</td>
+                            <td className="px-2 py-1 text-right"><PnlText value={p.pnl} /></td>
+                            <td className="px-2 py-1 text-right"><PnlPctText value={p.pnl_pct} /></td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
 // ── 主页面 ──────────────────────────────────────────────────────
 
 const TABS = [
   { key: 'trade', label: '交易回测' },
+  { key: 'snapshot', label: '持仓快照回测' },
   { key: 'manual', label: '手动回测' },
   { key: 'history', label: '回测历史' },
 ] as const
@@ -415,6 +620,7 @@ export default function BacktestPage() {
 
       {/* Tab 内容 */}
       {activeTab === 'trade' && <TradeBacktestTab />}
+      {activeTab === 'snapshot' && <SnapshotBacktestTab />}
       {activeTab === 'manual' && <ManualBacktestTab />}
       {activeTab === 'history' && <HistoryTab />}
     </div>

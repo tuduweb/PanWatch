@@ -1228,3 +1228,51 @@ class ChatPendingAction(Base):
     expires_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class TradeRecord(Base):
+    """独立交易记录（不绑定 Position，可手动/图片识别录入）"""
+
+    __tablename__ = "trade_records"
+    __table_args__ = (
+        Index("ix_trade_records_account_traded", "account_id", "traded_at"),
+        Index("ix_trade_records_symbol_market", "symbol", "market"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    account_id = Column(
+        Integer, ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False
+    )
+    symbol = Column(String, nullable=False)  # 股票代码，如 "600519"
+    market = Column(String, nullable=False, default="CN")  # CN/HK/US
+    stock_name = Column(String, default="")  # 股票名称快照
+    side = Column(String, nullable=False)  # buy / sell / dividend / transfer
+    price = Column(Float, nullable=True)  # 成交单价（分红/转账可为 null）
+    quantity = Column(Integer, nullable=True)  # 成交数量
+    amount = Column(Float, nullable=False)  # 成交金额
+    fee = Column(Float, default=0.0)  # 手续费
+    note = Column(String, nullable=True)  # 备注
+    source = Column(String, default="manual")  # manual / image / import
+    image_batch_id = Column(String, nullable=True)  # 图片识别批次 ID
+    position_id = Column(Integer, nullable=True)  # 关联的持仓 ID（可选）
+    traded_at = Column(DateTime, nullable=False)  # 成交时间
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+    account = relationship("Account")
+
+
+class TradeRecognitionBatch(Base):
+    """图片识别批次"""
+
+    __tablename__ = "trade_recognition_batches"
+
+    id = Column(String, primary_key=True)  # UUID
+    account_id = Column(
+        Integer, ForeignKey("accounts.id"), nullable=True
+    )
+    image_count = Column(Integer, default=0)
+    status = Column(String, default="pending")  # pending/confirmed/discarded
+    raw_result = Column(JSON, default={})  # AI 原始识别结果
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())

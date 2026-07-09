@@ -1883,6 +1883,60 @@ CREATE TABLE backtest_runs (
     )
 
 
+def _m127_trade_records_and_recognition(conn: Connection) -> None:
+    """交易记录表 + 图片识别批次表"""
+    conn.execute(
+        text(
+            """
+    CREATE TABLE IF NOT EXISTS trade_records (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        symbol VARCHAR NOT NULL,
+        market VARCHAR NOT NULL DEFAULT 'CN',
+        stock_name VARCHAR DEFAULT '',
+        side VARCHAR NOT NULL,
+        price FLOAT,
+        quantity INTEGER,
+        amount FLOAT NOT NULL,
+        fee FLOAT DEFAULT 0.0,
+        note VARCHAR,
+        source VARCHAR DEFAULT 'manual',
+        image_batch_id VARCHAR,
+        position_id INTEGER,
+        traded_at DATETIME NOT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+    """
+        )
+    )
+    _create_index_if_missing(
+        conn,
+        "ix_trade_records_account_traded",
+        "CREATE INDEX ix_trade_records_account_traded ON trade_records(account_id, traded_at)",
+    )
+    _create_index_if_missing(
+        conn,
+        "ix_trade_records_symbol_market",
+        "CREATE INDEX ix_trade_records_symbol_market ON trade_records(symbol, market)",
+    )
+    conn.execute(
+        text(
+            """
+    CREATE TABLE IF NOT EXISTS trade_recognition_batches (
+        id VARCHAR PRIMARY KEY,
+        account_id INTEGER REFERENCES accounts(id),
+        image_count INTEGER DEFAULT 0,
+        status VARCHAR DEFAULT 'pending',
+        raw_result JSON DEFAULT '{}',
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+    """
+        )
+    )
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(101, "agent_config_kind_and_visibility", _m101_agent_config_kind),
     Migration(102, "backfill_agent_kind_data", _m102_backfill_agent_kind),
@@ -1910,6 +1964,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(124, "paper_trading_security_type", _m124_paper_trading_security_type),
     Migration(125, "position_status_closed", _m125_position_status_closed),
     Migration(126, "backtest_runs_table", _m126_backtest_runs_table),
+    Migration(127, "trade_records_and_recognition", _m127_trade_records_and_recognition),
 )
 
 

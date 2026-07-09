@@ -14,6 +14,7 @@ from src.core.backtest.service import (
     list_backtest_runs,
     get_backtest_run,
 )
+from src.core.backtest.snapshot_backtest import backtest_position_snapshots
 from src.web.database import get_db
 
 logger = logging.getLogger(__name__)
@@ -52,6 +53,12 @@ class BatchBacktestBody(BaseModel):
     date_to: str | None = None    # YYYY-MM-DD
     source_type: str | None = None  # "trade" | "signal" | "position_trade"
     cf_mode: str = "hold_cash"
+
+
+class SnapshotBacktestBody(BaseModel):
+    dates: list[str]          # N 个日期，如 ["2026-06-01", "2026-07-01"]
+    account_id: int | None = None
+    source: str = "both"      # "position" | "trade_record" | "both"
 
 
 # ── Endpoints ───────────────────────────────────────────────────────
@@ -197,3 +204,16 @@ def api_batch_backtest(body: BatchBacktestBody, db: Session = Depends(get_db)):
         "results": results[:50],
         "errors": errors[:10],
     }
+
+
+@router.post("/snapshot")
+def api_snapshot_backtest(body: SnapshotBacktestBody):
+    """持仓快照回测：重建 N 个日期的持仓快照，计算持有至今收益，多线对比。"""
+    result = backtest_position_snapshots(
+        dates=body.dates,
+        account_id=body.account_id,
+        source=body.source,
+    )
+    if not result.get("ok"):
+        raise HTTPException(400, result.get("error", "回测失败"))
+    return result

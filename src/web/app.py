@@ -29,6 +29,7 @@ from src.web.api import (
     local_skills,
     mcp,
     backtest,
+    trade_records,
 )
 from src.web.api import factors
 from src.web.api import health
@@ -184,6 +185,12 @@ app.include_router(
     backtest.router,
     prefix="/api/backtest",
     tags=["backtest"],
+    dependencies=protected,
+)
+app.include_router(
+    trade_records.router,
+    prefix="/api/trade-records",
+    tags=["trade-records"],
     dependencies=protected,
 )
 

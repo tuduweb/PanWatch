@@ -12,6 +12,7 @@ certifi
 pytest>=7.0.0
 tenacity>=8.2.0
 fastapi>=0.104.0
+python-multipart>=0.0.6
 uvicorn>=0.24.0
 sqlalchemy>=2.0.0
 playwright==1.57.0
