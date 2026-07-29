@@ -1254,6 +1254,7 @@ class TradeRecord(Base):
     note = Column(String, nullable=True)  # 备注
     source = Column(String, default="manual")  # manual / image / import
     image_batch_id = Column(String, nullable=True)  # 图片识别批次 ID
+    import_id = Column(String, nullable=True)  # 导入去重 ID（如 txn_001）
     position_id = Column(Integer, nullable=True)  # 关联的持仓 ID（可选）
     traded_at = Column(DateTime, nullable=False)  # 成交时间
     created_at = Column(DateTime, server_default=func.now())
