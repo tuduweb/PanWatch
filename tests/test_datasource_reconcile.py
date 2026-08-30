@@ -1,4 +1,4 @@
-"""数据源表温和对账(server.reconcile_data_sources):补齐缺失默认 + 删孤儿,保留用户自定义不动。"""
+"""数据源表温和对账(reconcile_data_sources):补齐缺失默认 + 删孤儿,保留用户自定义不动。"""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from src.web import models as M  # noqa: F401  确保模型注册到 Base.metada
 from src.web.database import Base
 from src.web.models import DataSource
 
-import server
+from src.web.datasource_seed import reconcile_data_sources
 
 
 def _make_session():
@@ -71,7 +71,7 @@ def test_reconcile_deletes_orphans_keeps_user_custom_and_fills_missing_defaults(
     db.commit()
     # 故意不插入某个 seed 默认(例如东方财富 K线),验证 reconcile 会补回
 
-    result = server.reconcile_data_sources(db)
+    result = reconcile_data_sources(db)
 
     remaining = {(s.type, s.provider): s for s in db.query(DataSource).all()}
 

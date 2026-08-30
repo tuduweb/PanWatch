@@ -119,12 +119,15 @@ def test_tools_list_discovery(client_and_session):
     assert r.status_code == 200
     tools = r.json()["result"]["tools"]
     names = {t["name"] for t in tools}
+    # dev 合并后新增两个只读工具(持仓变动流水/个股新闻)
     assert names == {
         "get_portfolio",
         "get_stock_quote",
         "get_technical_analysis",
         "get_stock_suggestions",
         "get_watchlist",
+        "get_recent_trades",
+        "get_stock_news",
     }
     assert all("inputSchema" in t for t in tools)
 

@@ -71,7 +71,6 @@ def _clear_market_caches():
         kline_collector.clear_kline_cache()
         capital_flow_collector._FLOW_CACHE.clear()
         market_api.clear_indices_cache()
-        discovery_collector._DISCOVERY_CACHE.clear()
         try:
             from src.collectors import etf_collector
             etf_collector._ETF_SPOT_CACHE.clear()

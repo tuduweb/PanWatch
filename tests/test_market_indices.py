@@ -12,15 +12,7 @@ def test_market_indices_config_includes_new_us_indices():
 
 
 def test_get_market_indices_merges_tencent_and_eastmoney(monkeypatch):
-    """应合并腾讯与东财两路行情并保留配置顺序。"""
-    def fake_tencent(symbols):
-        assert "usINX" in symbols
-        assert "usNDX" in symbols
-        return [
-            {"symbol": ".INX", "current_price": 5000.0, "change_pct": 0.5, "change_amount": 25.0, "prev_close": 4975.0},
-            {"symbol": ".NDX", "current_price": 18000.0, "change_pct": -0.2, "change_amount": -36.0, "prev_close": 18036.0},
-        ]
-
+    """腾讯 quotes 覆盖常规指数,东财兜底补全球指数(美元指数),并保留配置顺序。"""
     def fake_eastmoney(secid):
         assert secid == "100.UDI"
         return {
@@ -30,14 +22,28 @@ def test_get_market_indices_merges_tencent_and_eastmoney(monkeypatch):
             "prev_close": 104.4,
         }
 
-    monkeypatch.setattr(market_api, "_fetch_tencent_quotes", fake_tencent)
+    captured: dict = {}
+
+    class _MD:
+        def index_quotes(self, tencent_symbols):
+            captured["symbols"] = list(tencent_symbols)
+            return [
+                {"symbol": ".INX", "current_price": 5000.0, "change_pct": 0.5, "change_amount": 25.0, "prev_close": 4975.0},
+                {"symbol": ".NDX", "current_price": 18000.0, "change_pct": -0.2, "change_amount": -36.0, "prev_close": 18036.0},
+            ]
+
+    monkeypatch.setattr(market_api, "get_market_data", lambda: _MD())
     monkeypatch.setattr(market_api, "_fetch_eastmoney_index", fake_eastmoney)
+    # spark 非本用例关注点,桩掉避免真实联网
+    monkeypatch.setattr(market_api, "get_index_klines", lambda *a, **k: [])
 
     import asyncio
 
     rows = asyncio.run(market_api.get_market_indices())
     by_name = {row["name"]: row for row in rows}
 
+    assert "usINX" in captured["symbols"]
+    assert "usNDX" in captured["symbols"]
     assert by_name["标普500"]["current_price"] == 5000.0
     assert by_name["纳斯达克100"]["change_pct"] == -0.2
     assert by_name["美元指数"]["current_price"] == 104.5

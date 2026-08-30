@@ -85,8 +85,9 @@ _YFINANCE_CACHE_TTL_SECONDS = 300
 
 
 # 调用来源标记统一在 market_http(全项目共享一个 contextvar)。
-# 保留 kline_source 名称,兼容已有调用方(schedulers 等)。
+# 保留 kline_source / _source_suffix 名称,兼容已有调用方(schedulers 等)。
 kline_source = fetch_source
+_source_suffix = source_suffix
 
 
 # ── K线按市场状态缓存 ──────────────────────────────────────────────────────
@@ -1551,20 +1552,12 @@ class KlineCollector:
 
             now = time.time()
             # 3) 负缓存:刚失败过的标的,冷却窗口内返回陈旧/空,不再联网
+            #    (不足 need 的部分结果也直接服务,否则正缓存永不命中会反复重打补全源;
+            #     美股脏数据逃逸由下方 us_junk 分支处理,冷却到期后自然重试)
             if now < _FAIL_UNTIL.get(cache_key, 0.0):
                 stale = _KLINE_CACHE.get(cache_key)
                 bars = stale[2] if stale else []
-                if not (
-                    (
-                        self.market == MarketCode.US
-                        and _us_kline_clearly_insufficient(bars, need)
-                    )
-                    or (
-                        self.market == MarketCode.CN
-                        and _cn_kline_insufficient_for_need(bars, need)
-                    )
-                ):
-                    return _slice_klines(bars, need)
+                return _slice_klines(bars, need)
 
             klines = _filter_valid_klines(self._fetch_all_sources(symbol, days))
             if klines and len(klines) >= need:
@@ -1575,18 +1568,10 @@ class KlineCollector:
                 # 空 或 拿到部分但不足 need(常见:HK 腾讯不足 + eastmoney 补全失败,
                 # 正缓存因 count<need 永不命中 → 每轮重打补全源刷屏)→ 固化冷却。
                 # 部分结果仍缓存下来,冷却窗口内直接服务,避免反复联网。
-                # 美股腾讯 1-2 条脏数据除外:不缓存、不长期负缓存,便于 yfinance 兜底重试。
-                us_junk = (
-                    self.market == MarketCode.US
-                    and klines
-                    and _us_kline_clearly_insufficient(klines, need)
-                )
-                if klines and not us_junk:
+                # (多源补全已由 marketdata Engine 在包内完成,这里只做缓存与冷却)
+                if klines:
                     _KLINE_CACHE[cache_key] = (now, len(klines), list(klines))
-                if not klines or us_junk:
-                    _FAIL_UNTIL[cache_key] = now + min(_fail_cooldown(self.market), 15.0)
-                else:
-                    _FAIL_UNTIL[cache_key] = now + _fail_cooldown(self.market)
+                _FAIL_UNTIL[cache_key] = now + _fail_cooldown(self.market)
             return _slice_klines(klines, need)
 
     def _cache_hit(self, cache_key: str, need: int) -> list[KlineData] | None:

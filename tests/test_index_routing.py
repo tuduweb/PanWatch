@@ -48,10 +48,14 @@ def test_get_market_indices_uses_marketdata(monkeypatch):
     monkeypatch.setattr(mkt, "get_market_data", lambda: _MD())
     # spark 取数不是本用例关注点,桩掉避免真实联网(见 test_market_indices_spark.py 专测 spark)。
     monkeypatch.setattr(mkt, "get_index_klines", lambda *a, **k: [])
+    # 东财全球指数兜底(美元指数等)同样桩掉,避免真实联网。
+    monkeypatch.setattr(mkt, "_fetch_eastmoney_index", lambda secid: None)
 
     out = asyncio.run(mkt.get_market_indices())
 
-    assert captured["symbols"] == [idx["tencent_symbol"] for idx in mkt.MARKET_INDICES]
+    assert captured["symbols"] == [
+        idx["tencent_symbol"] for idx in mkt.MARKET_INDICES if idx.get("tencent_symbol")
+    ]
     sh = next(i for i in out if i["symbol"] == "000001")
     assert sh["current_price"] == 3200.0 and sh["change_pct"] == 0.63
     # 未命中行情的指数仍返回基本信息占位(current_price=None),匹配逻辑不变

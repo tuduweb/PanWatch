@@ -3,6 +3,10 @@ import asyncio
 
 import src.web.api.market as mkt
 
+# 合并 dev 配置后含 GLOBAL 美元指数(无腾讯 symbol/市场码,spark 走 fail-soft 空列表),
+# 可路由到 MarketCode 的指数集合用于 spark 断言。
+ROUTABLE_INDICES = [idx for idx in mkt.MARKET_INDICES if idx["market"] in ("CN", "HK", "US")]
+
 
 class _K:
     """极简 K 线桩,只需 .close 供 spark 取值。"""
@@ -44,9 +48,14 @@ def test_spark_injected_for_each_index(monkeypatch):
 
     assert len(out) == len(mkt.MARKET_INDICES)
     for item in out:
-        assert item["spark"] == [100 + i for i in range(20)]
+        if item["market"] in ("CN", "HK", "US"):
+            assert item["spark"] == [100 + i for i in range(20)]
+        else:
+            # GLOBAL 指数(美元指数)无法构造 MarketCode,spark 恒为空
+            assert item["spark"] == []
     # 近20日收盘:days=20 原样透传
     assert all(d == 20 for d in captured_days.values())
+    assert len(captured_days) == len(ROUTABLE_INDICES)
 
 
 def test_spark_failsoft_on_error_or_unmapped(monkeypatch):
@@ -115,4 +124,5 @@ def test_indices_response_cached_60s(monkeypatch):
 
     assert out1 == out2
     assert call_count["quotes"] == 1
-    assert call_count["klines"] == len(mkt.MARKET_INDICES)  # 只在第一次调用时逐指数拉取一次
+    # 只在第一次调用时逐(可路由)指数拉取一次;GLOBAL 指数在构造 MarketCode 时即失败,不联网
+    assert call_count["klines"] == len(ROUTABLE_INDICES)

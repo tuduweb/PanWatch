@@ -56,6 +56,7 @@ from src.web.api.auth import (
     get_jwt_secret,
     hash_password,
 )
+from src.core.log_context import bind_log_context
 from src.web.database import get_db
 from src.web.stock_list import search_stocks
 from src.web.api.market import MARKET_INDICES
@@ -183,6 +184,9 @@ def _audit_write_tool(
             "arguments": safe_args,
         }
     }
+    # event/agent_name 经 log_context 注入(extra 直传 "event" 会与
+    # main 的 LogRecord 工厂保留键冲突触发 KeyError)
+    bind_log_context(event="mcp.audit", agent_name="mcp", tags=mcp_tags)
     logger.info(
         "[mcp.audit] user=%s auth=%s perm=%s tool=%s status=%s duration_ms=%s args=%s",
         principal.get("user"),
@@ -192,11 +196,6 @@ def _audit_write_tool(
         status_text,
         duration_ms,
         safe_args,
-        extra={
-            "event": "mcp.audit",
-            "agent_name": "mcp",
-            "tags": mcp_tags,
-        },
     )
 
 

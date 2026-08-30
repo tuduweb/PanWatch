@@ -17,8 +17,9 @@ def client(db):
         yield db
 
     app.dependency_overrides[get_db] = _override_get_db
-    with TestClient(app) as c:
-        yield c
+    # 不用上下文管理器:避免触发 server.py 劫持挂载的生产 lifespan
+    # (会启动真实调度器/AI 后台任务,关闭时置位全局 shutting-down 标志,污染后续用例)
+    yield TestClient(app)
     app.dependency_overrides.clear()
 
 

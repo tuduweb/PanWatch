@@ -26,7 +26,7 @@ from src.core.pat import (
     looks_like_pat,
     verify_pat_hash,
 )
-from src.web.api.chat import CHAT_TOOLS, _execute_tool
+from src.web.api.chat import READONLY_CHAT_TOOLS, _execute_tool
 from src.web.database import SessionLocal, get_db
 from src.web.models import MCPCallLog, PersonalAccessToken
 
@@ -38,7 +38,7 @@ DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "PanWatch", "version": "0.1.0"}
 
 # 只读工具白名单(复用 chat 的工具定义,新增工具自动纳入)
-READ_TOOL_NAMES = {t["function"]["name"] for t in CHAT_TOOLS}
+READ_TOOL_NAMES = {t["function"]["name"] for t in READONLY_CHAT_TOOLS}
 
 # last_used 写入节流窗口(秒),避免每次 tool call 都写库
 _LAST_USED_THROTTLE_S = 60
@@ -189,9 +189,9 @@ def prune_mcp_logs(retention_days: int = MCP_LOG_RETENTION_DAYS) -> int:
 
 
 def _mcp_tools() -> list[dict]:
-    """CHAT_TOOLS(OpenAI function schema)→ MCP tool 列表。"""
+    """READONLY_CHAT_TOOLS(OpenAI function schema)→ MCP tool 列表。"""
     tools = []
-    for t in CHAT_TOOLS:
+    for t in READONLY_CHAT_TOOLS:
         fn = t["function"]
         tools.append(
             {

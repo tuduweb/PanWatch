@@ -57,9 +57,40 @@ def test_etf_overview_passes_query_params(monkeypatch):
         app.dependency_overrides.clear()
 
 
-def test_etf_overview_requires_auth():
+def test_etf_overview_requires_auth(monkeypatch):
     """未携带 token 返回 401(鉴权生效)。"""
-    # 不覆盖依赖,直接裸调
-    client = TestClient(app)
-    res = client.get("/api/stocks/etf/510300/overview")
-    assert res.status_code == 401
+    # 封闭式环境:内存库 + 已设置密码,避免依赖本机真实 DB 是否初始化过账号
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    from src.web.database import Base, get_db
+    from src.web.api.auth import set_password_hash, hash_password
+
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
+    )
+    Base.metadata.create_all(engine)
+    TestSession = sessionmaker(bind=engine)
+
+    def _db():
+        db = TestSession()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    db = TestSession()
+    try:
+        set_password_hash(db, hash_password("secret123"))
+        db.commit()
+    finally:
+        db.close()
+
+    app.dependency_overrides[get_db] = _db
+    monkeypatch.setattr("src.collectors.etf_collector.get_etf_overview", MagicMock(return_value={}))
+    try:
+        client = TestClient(app)
+        res = client.get("/api/stocks/etf/510300/overview")
+        assert res.status_code == 401
+    finally:
+        app.dependency_overrides.clear()

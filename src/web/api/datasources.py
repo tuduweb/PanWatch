@@ -100,7 +100,7 @@ def _is_orphan(type_: str, provider: str) -> bool:
     与 server.reconcile_data_sources 的孤儿判定保持一致(legal = 包内集合 | seed 集合)。
     """
     from marketdata import PACKAGE_VENDORS_BY_TYPE
-    from server import _seed_providers_by_type
+    from src.web.datasource_seed import _seed_providers_by_type
 
     legal = PACKAGE_VENDORS_BY_TYPE.get(type_, frozenset()) | _seed_providers_by_type().get(type_, set())
     return provider not in legal
@@ -192,7 +192,7 @@ def get_datasource_types():
 @router.post("/reset-to-seed")
 def reset_datasources_to_seed(db: Session = Depends(get_db)):
     """数据源表温和对账:补齐缺失的预置默认 + 删除孤儿行,保留用户有效自定义/凭证。"""
-    from server import reconcile_data_sources
+    from src.web.datasource_seed import reconcile_data_sources
 
     summary = reconcile_data_sources(db)
     logger.info(f"数据源手动对账完成: {summary}")

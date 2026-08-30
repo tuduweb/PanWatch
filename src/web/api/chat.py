@@ -196,9 +196,12 @@ async def _execute_tool(
     name: str,
     args: dict,
     *,
-    conversation_id: int,
-    pending_action_ids: list[str],
+    conversation_id: int | None = None,
+    pending_action_ids: list[str] | None = None,
 ) -> str:
+    # pending_action_ids 为 None 时(如 MCP 只读调用)自动降级为局部列表,动作工具不可落库
+    if pending_action_ids is None:
+        pending_action_ids = []
     """执行工具调用，返回结果文本。"""
     try:
         if name == "get_portfolio":
@@ -899,6 +902,7 @@ async def _run_chat_stream_task(conversation_id: int, stream: SSEStream) -> None
 
         messages_for_ai = await _build_messages_for_ai(db, conv)
         ai_client = _get_ai_client(db, conv.ai_model_id)
+        chat_tools = _build_chat_tools(db)
         ai_response = ""
 
         # P2 试点:识别"全面诊断持仓"意图 → 走计划驱动(复用工具执行器,plan 事件推前端)
@@ -922,7 +926,7 @@ async def _run_chat_stream_task(conversation_id: int, stream: SSEStream) -> None
                     final_msg = None
                     try:
                         async for kind, payload in ai_client.chat_stream(
-                            messages_for_ai, tools=CHAT_TOOLS, temperature=0.5,
+                            messages_for_ai, tools=chat_tools, temperature=0.5,
                         ):
                             if kind == "token":
                                 await stream.publish("token", {"text": payload})

@@ -147,7 +147,7 @@ async def get_market_indices():
     if cached and now - cached[0] < _INDICES_CACHE_TTL_S:
         return cached[1]
 
-    tencent_symbols = [idx["tencent_symbol"] for idx in MARKET_INDICES]
+    tencent_symbols = [idx["tencent_symbol"] for idx in MARKET_INDICES if idx.get("tencent_symbol")]
 
     try:
         quotes = get_market_data().index_quotes(tencent_symbols)
@@ -173,13 +173,12 @@ async def get_market_indices():
     result = []
     for idx in MARKET_INDICES:
         # 使用 response_symbol 匹配
-        quote = quote_map.get(idx["response_symbol"])
+        quote = quote_map.get(idx.get("response_symbol", ""))
+        if quote is None and idx.get("eastmoney_secid"):
+            # 腾讯无覆盖的全球指数(如美元指数)走东财兜底
+            quote = _fetch_eastmoney_index(idx["eastmoney_secid"]) or None
         spark = spark_map.get(idx["symbol"], [])
 
-    eastmoney_map: dict[str, dict[str, float]] = {}
-    for idx in eastmoney_indices:
-        secid = idx["eastmoney_secid"]
-        quote = _fetch_eastmoney_index(secid)
         if quote:
             result.append({
                 "symbol": idx["symbol"],
