@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from '@panwatch/base-ui/components/ui/dialog'
 import InteractiveKline, { type KlineInterval, klineDialogFullscreenClassName } from '@panwatch/biz-ui/components/InteractiveKline'
 import { cn } from '@panwatch/base-ui'

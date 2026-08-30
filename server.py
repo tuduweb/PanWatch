@@ -1237,7 +1237,8 @@ async def lifespan(app):
     try:
         from src.web.api.mcp import prune_mcp_logs
 
-        scheduler.add_job(
+        # AgentScheduler 是封装层,底层 APScheduler 实例才提供 add_job
+        scheduler.scheduler.add_job(
             prune_mcp_logs,
             "cron",
             hour=4,

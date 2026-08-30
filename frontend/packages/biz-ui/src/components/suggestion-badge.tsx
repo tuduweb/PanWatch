@@ -26,6 +26,7 @@ export interface SuggestionInfo {
   prompt_context?: string // Prompt 上下文
   ai_response?: string    // AI 原始响应
   meta?: Record<string, any>
+  score?: number          // 技术评分(appendKlineSuggestionContext 展示用)
 }
 
 export interface KlineSummary {

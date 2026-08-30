@@ -29,6 +29,8 @@ export interface SourceHealth {
   p50_latency_ms: number | null
   last_error?: string
   last_success_at?: number
+}
+
 export interface DataSourceCookieHealth {
   status: 'not_configured' | 'unknown' | 'ok' | 'expired' | 'blocked' | 'error'
   label: string

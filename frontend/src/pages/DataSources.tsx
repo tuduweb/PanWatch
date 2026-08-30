@@ -385,6 +385,22 @@ export default function DataSourcesPage() {
                     </div>
                   </div>
                   <div className="flex items-center gap-1 flex-shrink-0">
+                    {source.type === 'news' && source.provider === 'xueqiu' && (
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-7 w-7"
+                        onClick={() => probeCookie(source.id)}
+                        disabled={probing === source.id}
+                        title="检测连通"
+                      >
+                        {probing === source.id ? (
+                          <span className="w-3 h-3 border-2 border-current/30 border-t-current rounded-full animate-spin" />
+                        ) : (
+                          <RefreshCw className="w-3.5 h-3.5" />
+                        )}
+                      </Button>
+                    )}
                     <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => moveSource(source, -1)} title="上移(提高优先级)">
                       <ChevronUp className="w-3.5 h-3.5" />
                     </Button>

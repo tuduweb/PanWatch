@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import { useNavigate, useLocation } from 'react-router-dom'
-import { Plus, Minus, Trash2, Pencil, Search, X, TrendingUp, Bot, Play, RefreshCw, Wallet, PiggyBank, ArrowUpRight, ArrowDownRight, Building2, ChevronDown, ChevronRight, Cpu, Bell, Clock, Newspaper, ExternalLink, PieChart, Archive, Landmark, GripVertical, Pin } from 'lucide-react'
+import { Plus, Trash2, Pencil, Search, X, TrendingUp, Bot, Play, RefreshCw, Wallet, PiggyBank, ArrowUpRight, ArrowDownRight, Building2, ChevronDown, ChevronRight, Cpu, Bell, Clock, Newspaper, ExternalLink, PieChart, Archive, Landmark, GripVertical, Pin } from 'lucide-react'
 import { fetchAPI, stocksApi, positionsApi, tradeDatetimeLocalToIso, tradeDatetimeIsoToLocal, type AIService, type NotifyChannel, type PositionAddResult, type PositionTrade, type PortfolioRecentTrade, type ClosedPosition, type InvestmentProfile, type IndustryChainInfo, type LmdReportSnapshot } from '@panwatch/api'
 import { useLocalStorage } from '@/lib/utils'
 import { SuggestionBadge, KlineLevelsBrief, type SuggestionInfo, type KlineSummary } from '@panwatch/biz-ui/components/suggestion-badge'
@@ -329,9 +329,6 @@ const emptyStockForm: StockForm = { symbol: '', name: '', market: 'CN', security
 const emptyAccountForm: AccountForm = { name: '', base_currency: 'CNY', available_funds: '0', other_fund_items: [] }
 
 const OTHER_FUND_LABEL_PRESETS = ['理财', '存款', '国债', '货币基金', '其他']
-
-const sumOtherFundItems = (items: OtherFundItem[] | OtherFundItemForm[] | undefined) =>
-  (items || []).reduce((sum, item) => sum + (parseFloat(String(item.amount)) || 0), 0)
 
 const formatOtherFundSummary = (
   items: OtherFundItem[] | undefined,
@@ -1087,6 +1084,7 @@ export default function StocksPage({ mode }: { mode?: 'positions' | 'watchlist' 
   const openDeepAnalysis = useCallback((stockId: number, symbol: string, name: string) => {
     setDeepAnalysisTarget({ stockId, symbol, name })
   }, [])
+  void openDeepAnalysis  // 深度分析入口由 openStockDetailDeep 提供,保留此函数待后续入口复用
   const [triggeringAgent, setTriggeringAgent] = useState<string | null>(null)
   const [schedulePreviewCache, setSchedulePreviewCache] = useState<Record<string, SchedulePreview | { error: string }>>({})
   const [schedulePreviewLoading, setSchedulePreviewLoading] = useState<Record<string, boolean>>({})
