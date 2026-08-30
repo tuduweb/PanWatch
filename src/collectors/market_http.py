@@ -83,6 +83,7 @@ def market_get(
     trust_env: bool = True,  # 遵循进程 env 代理(HTTP_PROXY/NO_PROXY),由 apply_proxy_env 统一设
     follow_redirects: bool = True,
     verify: bool = True,
+    proxy: str | None = None,
 ) -> Any | None:
     """按系统代理(env)+ host 节流 + 退避重试。成功返回解析结果,失败返回 None 并打带来源的日志。"""
     last_err: Any = None
@@ -95,6 +96,7 @@ def market_get(
                 headers=headers,
                 trust_env=trust_env,
                 verify=verify,
+                proxy=proxy,
             ) as client:
                 resp = client.get(url, params=params)
                 if raise_for_status:

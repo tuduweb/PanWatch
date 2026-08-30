@@ -1,5 +1,5 @@
 import { useEffect, useState, useCallback } from 'react'
-import { RefreshCw, Power, RotateCcw, X, TrendingUp, TrendingDown, Trophy, BarChart3, Wallet, Activity, Play, Bell, SlidersHorizontal } from 'lucide-react'
+import { RefreshCw, Power, RotateCcw, X, TrendingUp, TrendingDown, Trophy, BarChart3, Wallet, Activity, Play, Bell, SlidersHorizontal, FlaskConical } from 'lucide-react'
 import {
   paperTradingApi,
   type PaperTradingAccountResponse,
@@ -574,6 +574,7 @@ export default function PaperTradingPage() {
                       <th className="text-left py-2 px-2">策略</th>
                       <th className="text-right py-2 px-2">持仓天数</th>
                       <th className="text-right py-2 pl-2">平仓时间</th>
+                      <th className="text-right py-2 pl-2">回测</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -591,6 +592,15 @@ export default function PaperTradingPage() {
                         <td className="py-2 px-2 text-xs text-muted-foreground">{t.strategy_code || '-'}</td>
                         <td className="text-right py-2 px-2">{t.holding_days}天</td>
                         <td className="text-right py-2 pl-2 text-xs text-muted-foreground">{t.closed_at?.slice(0, 10) || '-'}</td>
+                        <td className="text-right py-2 pl-2">
+                          <button
+                            className="text-primary hover:text-primary/80 text-xs font-medium inline-flex items-center gap-0.5"
+                            onClick={() => window.location.hash = '/backtest?tab=trade'}
+                            title="反事实回测"
+                          >
+                            <FlaskConical className="w-3 h-3" />
+                          </button>
+                        </td>
                       </tr>
                     ))}
                   </tbody>

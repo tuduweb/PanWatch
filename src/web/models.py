@@ -69,7 +69,11 @@ class Account(Base):
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     name = Column(String, nullable=False)  # 账户名称，如 "招商证券"、"华泰证券"
-    available_funds = Column(Float, default=0)  # 可用资金
+    available_funds = Column(Float, default=0)  # 股票现金（账户币种，可用于买股票）
+    other_funds = Column(Float, default=0)  # 其他资产合计（账户币种，由 other_fund_items 汇总）
+    other_fund_items = Column(JSON, default=list)  # [{"label":"理财","amount":10000}, ...]
+    initial_funds = Column(Float, default=0)  # 初始资金（账户币种，= 股票现金 + 其他 + 持仓成本，自动计算）
+    base_currency = Column(String, nullable=False, server_default="CNY")  # CNY / HKD / USD
     enabled = Column(Boolean, default=True)
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
@@ -86,11 +90,20 @@ class Stock(Base):
     symbol = Column(String, nullable=False)
     name = Column(String, nullable=False)
     market = Column(String, nullable=False)  # CN / HK / US
+    security_type = Column(String, nullable=False, server_default="stock")  # stock / etf / index
     # 以下字段已废弃，持仓信息移至 Position 表
     cost_price = Column(Float, nullable=True)
     quantity = Column(Integer, nullable=True)
     invested_amount = Column(Float, nullable=True)
     sort_order = Column(Integer, default=0)
+    is_featured = Column(Boolean, default=False)  # 精华：关注列表优先展示
+    concept_tags_auto = Column(JSON, default=[])
+    concept_tags_manual = Column(JSON, default=[])
+    concept_tags_updated_at = Column(DateTime, nullable=True)
+    industry_chain_auto = Column(JSON, default={})  # LMD 产业链自动分类
+    industry_chain_manual = Column(JSON, default={})  # 手动覆盖的产业链分类
+    industry_chain_updated_at = Column(DateTime, nullable=True)
+    investment_profile = Column(JSON, default={})  # 长线投资计划
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
@@ -122,13 +135,46 @@ class Position(Base):
     invested_amount = Column(Float, nullable=True)  # 投入资金（用于盘中监控）
     sort_order = Column(Integer, default=0)
     trading_style = Column(
-        String, default="swing"
+        String, default="short"
     )  # short: 短线, swing: 波段, long: 长线
+    status = Column(String, default="open")  # open: 持仓中 / closed: 已清仓
+    closed_at = Column(DateTime, nullable=True)  # 清仓时间
+    realized_pnl = Column(Float, default=0.0)  # 清仓时锁定的累计实现盈亏
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
     account = relationship("Account", back_populates="positions")
     stock = relationship("Stock", back_populates="positions")
+    trades = relationship(
+        "PositionTrade", back_populates="position", cascade="all, delete-orphan"
+    )
+
+
+class PositionTrade(Base):
+    """持仓变动流水（买入/加仓等）"""
+
+    __tablename__ = "position_trades"
+    __table_args__ = (
+        Index("ix_position_trades_position_id", "position_id"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    position_id = Column(
+        Integer, ForeignKey("positions.id", ondelete="CASCADE"), nullable=False
+    )
+    side = Column(String, nullable=False, default="buy")  # buy | sell
+    price = Column(Float, nullable=False)
+    quantity = Column(Integer, nullable=False)
+    amount = Column(Float, nullable=False)  # price * quantity
+    cost_before = Column(Float, nullable=True)
+    qty_before = Column(Integer, nullable=True)
+    cost_after = Column(Float, nullable=True)
+    qty_after = Column(Integer, nullable=True)
+    note = Column(String, nullable=True)
+    traded_at = Column(DateTime, server_default=func.now())
+    created_at = Column(DateTime, server_default=func.now())
+
+    position = relationship("Position", back_populates="trades")
 
 
 class StockAgent(Base):
@@ -227,6 +273,24 @@ class AppSettings(Base):
     key = Column(String, unique=True, nullable=False)
     value = Column(String, default="")
     description = Column(String, default="")
+
+
+class LocalSkill(Base):
+    """本地 Hermes skill 注册（Skill 广场）。"""
+
+    __tablename__ = "local_skills"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    slug = Column(String, unique=True, nullable=False)
+    display_name = Column(String, nullable=False)
+    description = Column(String, default="")
+    skill_path = Column(String, default="")
+    source_root = Column(String, default="")
+    enabled = Column(Boolean, default=False)
+    config = Column(JSON, default={})
+    last_seen_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
 
 class DataSource(Base):
@@ -1004,6 +1068,7 @@ class PaperTradingPosition(Base):
     stock_symbol = Column(String, nullable=False)
     stock_market = Column(String, nullable=False, default="CN")
     stock_name = Column(String, default="")
+    security_type = Column(String, nullable=False, server_default="stock")  # stock / etf / index
     quantity = Column(Integer, nullable=False, default=100)
     entry_price = Column(Float, nullable=False)
     stop_loss = Column(Float, nullable=True)
@@ -1034,6 +1099,7 @@ class PaperTradingTrade(Base):
     stock_symbol = Column(String, nullable=False)
     stock_market = Column(String, nullable=False, default="CN")
     stock_name = Column(String, default="")
+    security_type = Column(String, nullable=False, server_default="stock")  # stock / etf / index
     quantity = Column(Integer, nullable=False, default=100)
     entry_price = Column(Float, nullable=False)
     exit_price = Column(Float, nullable=False)
@@ -1047,6 +1113,65 @@ class PaperTradingTrade(Base):
     opened_at = Column(DateTime, nullable=True)
     closed_at = Column(DateTime, server_default=func.now())
     meta = Column(JSON, default={})
+
+
+class BacktestRun(Base):
+    """回测运行记录"""
+
+    __tablename__ = "backtest_runs"
+    __table_args__ = (
+        Index("ix_backtest_symbol_market", "stock_symbol", "stock_market"),
+        Index("ix_backtest_source", "source_type", "source_id"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    # 来源：paper_trading_trade / position_trade / strategy_signal / manual
+    source_type = Column(String, nullable=False)  # "trade" | "signal" | "position_trade" | "manual"
+    source_id = Column(Integer, nullable=True)    # 对应的 trade/signal ID
+
+    # 标的信息
+    stock_symbol = Column(String, nullable=False)
+    stock_market = Column(String, nullable=False, default="CN")
+    stock_name = Column(String, default="")
+    security_type = Column(String, nullable=False, server_default="stock")  # stock/etf/index
+
+    # 回测参数
+    signal_date = Column(String, nullable=False)       # 信号日 YYYY-MM-DD
+    entry_price = Column(Float, nullable=True)          # None=次日开盘价
+    stop_loss = Column(Float, nullable=True)
+    target_price = Column(Float, nullable=True)
+    holding_days = Column(Integer, default=10)
+    initial_capital = Column(Float, default=1_000_000.0)
+    cash_per_trade = Column(Float, default=100_000.0)
+    cf_mode = Column(String, default="hold_cash")      # "hold_cash" | "hold_stock"
+
+    # 回测结果（做了这笔交易）
+    bt_entry_date = Column(String, nullable=True)
+    bt_entry_price = Column(Float, nullable=True)
+    bt_exit_date = Column(String, nullable=True)
+    bt_exit_price = Column(Float, nullable=True)
+    bt_quantity = Column(Integer, nullable=True)
+    bt_pnl = Column(Float, nullable=True)
+    bt_pnl_pct = Column(Float, nullable=True)
+    bt_fees = Column(Float, nullable=True)
+    bt_exit_reason = Column(String, nullable=True)  # stop_loss/target/expire/eod
+    bt_holding_bars = Column(Integer, nullable=True)
+
+    # 反事实结果
+    cf_holding_days = Column(Integer, nullable=True)
+    cf_current_price = Column(Float, nullable=True)
+    cf_return_pct = Column(Float, nullable=True)
+    cf_pnl = Column(Float, nullable=True)
+
+    # 对比结论
+    delta_pnl = Column(Float, nullable=True)            # 做了 vs 没做的盈亏差
+    decision = Column(String, nullable=True)            # "correct" | "wrong" | "neutral"
+
+    # 元数据
+    status = Column(String, default="completed")  # pending/completed/failed
+    error = Column(String, default="")
+    params = Column(JSON, default={})
+    created_at = Column(DateTime, server_default=func.now())
 
 
 class ChatConversation(Base):
@@ -1127,3 +1252,72 @@ class MCPCallLog(Base):
     duration_ms = Column(Integer, default=0)
     client_ip = Column(String, nullable=True)
     called_at = Column(DateTime, server_default=func.now())
+class ChatPendingAction(Base):
+    """AI 对话待确认操作"""
+
+    __tablename__ = "chat_pending_actions"
+    __table_args__ = (
+        Index("ix_chat_pending_conv", "conversation_id", "status"),
+        Index("ix_chat_pending_msg", "message_id"),
+    )
+
+    id = Column(String, primary_key=True)
+    conversation_id = Column(Integer, nullable=False)
+    message_id = Column(Integer, nullable=True)
+    action_type = Column(String, nullable=False)
+    payload = Column(JSON, default={})
+    preview = Column(JSON, default={})
+    status = Column(String, default="pending")
+    result = Column(JSON, nullable=True)
+    expires_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class TradeRecord(Base):
+    """独立交易记录（不绑定 Position，可手动/图片识别录入）"""
+
+    __tablename__ = "trade_records"
+    __table_args__ = (
+        Index("ix_trade_records_account_traded", "account_id", "traded_at"),
+        Index("ix_trade_records_symbol_market", "symbol", "market"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    account_id = Column(
+        Integer, ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False
+    )
+    symbol = Column(String, nullable=False)  # 股票代码，如 "600519"
+    market = Column(String, nullable=False, default="CN")  # CN/HK/US
+    stock_name = Column(String, default="")  # 股票名称快照
+    side = Column(String, nullable=False)  # buy / sell / dividend / transfer
+    price = Column(Float, nullable=True)  # 成交单价（分红/转账可为 null）
+    quantity = Column(Integer, nullable=True)  # 成交数量
+    amount = Column(Float, nullable=False)  # 成交金额
+    fee = Column(Float, default=0.0)  # 手续费
+    note = Column(String, nullable=True)  # 备注
+    source = Column(String, default="manual")  # manual / image / import
+    image_batch_id = Column(String, nullable=True)  # 图片识别批次 ID
+    import_id = Column(String, nullable=True)  # 导入去重 ID（如 txn_001）
+    position_id = Column(Integer, nullable=True)  # 关联的持仓 ID（可选）
+    traded_at = Column(DateTime, nullable=False)  # 成交时间
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+    account = relationship("Account")
+
+
+class TradeRecognitionBatch(Base):
+    """图片识别批次"""
+
+    __tablename__ = "trade_recognition_batches"
+
+    id = Column(String, primary_key=True)  # UUID
+    account_id = Column(
+        Integer, ForeignKey("accounts.id"), nullable=True
+    )
+    image_count = Column(Integer, default=0)
+    status = Column(String, default="pending")  # pending/confirmed/discarded
+    raw_result = Column(JSON, default={})  # AI 原始识别结果
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())

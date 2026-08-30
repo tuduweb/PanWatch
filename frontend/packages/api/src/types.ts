@@ -29,6 +29,13 @@ export interface SourceHealth {
   p50_latency_ms: number | null
   last_error?: string
   last_success_at?: number
+export interface DataSourceCookieHealth {
+  status: 'not_configured' | 'unknown' | 'ok' | 'expired' | 'blocked' | 'error'
+  label: string
+  message: string
+  checked_at?: string | null
+  sample_count?: number
+  update_hint?: string
 }
 
 export interface DataSource {
@@ -45,4 +52,5 @@ export interface DataSource {
   health?: SourceHealth | null
   /** 孤儿源:该 (type, provider) 在包内无对应 vendor 且不在种子里,抓取/测试必失败。 */
   is_orphan?: boolean
+  cookie_health?: DataSourceCookieHealth | null
 }

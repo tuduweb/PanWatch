@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import logging
+import math
+import json
+import random
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import threading
 import time
 
-from src.collectors.market_http import fetch_source
+import httpx
+
+from src.collectors.market_http import fetch_source, source_suffix
+from src.core.cn_symbol import get_cn_prefix, is_cn_sh
+from src.core.timezone import beijing_now
 from src.models.market import MARKETS, MarketCode
 
 logger = logging.getLogger(__name__)
@@ -19,6 +26,62 @@ def get_market_data():
     """惰性 import,避免包未装/循环 import 影响本模块加载。"""
     from src.core.marketdata_client import get_market_data as _g
     return _g()
+
+
+def _finite_float(value) -> float | None:
+    """转为 float；nan/inf 视为无效(None)，避免 JSON 序列化失败。"""
+    if value is None:
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _filter_valid_klines(bars: list["KlineData"]) -> list["KlineData"]:
+    """去掉 OHLC 含 nan/inf 的脏 K 线。"""
+    out: list[KlineData] = []
+    for k in bars or []:
+        if all(
+            _finite_float(x) is not None
+            for x in (k.open, k.close, k.high, k.low)
+        ):
+            out.append(k)
+    return out
+
+
+def _slice_klines(bars: list["KlineData"], need: int) -> list["KlineData"]:
+    clean = _filter_valid_klines(bars)
+    return clean[-need:] if len(clean) > need else clean
+
+
+def _sanitize_json_floats(value):
+    """递归将 dict/list 中的 nan/inf 浮点转为 None。"""
+    if isinstance(value, dict):
+        return {k: _sanitize_json_floats(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_json_floats(v) for v in value]
+    if isinstance(value, float):
+        return _finite_float(value)
+    return value
+
+
+# 腾讯日K线 API
+TENCENT_KLINE_URL = "http://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+TENCENT_MINUTE_URL = "http://web.ifzq.gtimg.cn/appstock/app/minute/query"
+EASTMONEY_KLINE_URL = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
+EASTMONEY_TRENDS_URL = "https://push2.eastmoney.com/api/qt/stock/trends2/get"
+
+
+_STOOQ_CACHE: dict[str, tuple[float, list["KlineData"]]] = {}
+_STOOQ_CACHE_TTL_SECONDS = 300
+_EASTMONEY_CACHE: dict[str, tuple[float, int, list["KlineData"]]] = {}
+_EASTMONEY_CACHE_TTL_SECONDS = 300
+_EASTMONEY_FAIL_UNTIL: dict[str, float] = {}
+_EASTMONEY_FAIL_COOLDOWN_S = 120.0
+_YFINANCE_CACHE: dict[str, tuple[float, int, list["KlineData"]]] = {}
+_YFINANCE_CACHE_TTL_SECONDS = 300
 
 
 # 调用来源标记统一在 market_http(全项目共享一个 contextvar)。
@@ -81,6 +144,225 @@ def clear_kline_cache() -> None:
     """清空 K线内存缓存与失败冷却标记(测试隔离用)。"""
     _KLINE_CACHE.clear()
     _FAIL_UNTIL.clear()
+    _YFINANCE_CACHE.clear()
+    _EASTMONEY_FAIL_UNTIL.clear()
+    _BAOSTOCK_CACHE.clear()
+    _BAOSTOCK_FAIL_UNTIL.clear()
+    _INTRADAY_TRENDS_CACHE.clear()
+
+
+def _us_kline_clearly_insufficient(bars: list["KlineData"], need: int) -> bool:
+    """腾讯美股常只回 1-2 条脏数据,不应被负缓存长期当作有效结果。"""
+    return len(bars) < max(10, min(need, 30))
+
+
+def _cn_kline_insufficient_for_need(bars: list["KlineData"], need: int) -> bool:
+    """A 股条数不足时不走负缓存短路,便于 Baostock 等后续兜底源重试。"""
+    return len(bars) < max(10, min(need, int(need * 0.6)))
+
+
+def _fetch_stooq_us_klines(symbol: str) -> list[KlineData]:
+    """Fetch daily US kline from Stooq (CSV, free, no key).
+
+    Endpoint: https://stooq.com/q/d/l/?s=aapl.us&i=d
+    """
+
+    sym = (symbol or "").strip().lower()
+    if not sym:
+        return []
+
+    now = time.time()
+    cached = _STOOQ_CACHE.get(sym)
+    stale = cached[1] if cached else []
+    if cached and (now - cached[0]) < _STOOQ_CACHE_TTL_SECONDS:
+        return cached[1]
+
+    # Stooq uses dot for class shares (e.g., brk.b). Keep as-is.
+    stooq_sym = f"{sym}.us"
+    url = "https://stooq.com/q/d/l/"
+    params = {"s": stooq_sym, "i": "d"}
+    headers = {"User-Agent": "AlphaMind/1.0 (+https://github.com/)"}
+    last_err = None
+    text = ""
+    for attempt in range(3):
+        try:
+            timeout = 12 + attempt * 6
+            with httpx.Client(
+                follow_redirects=True,
+                timeout=timeout,
+                headers=headers,
+                trust_env=False,  # 行情直连,绕过 env 代理(生产代理会拦行情接口)
+            ) as client:
+                resp = client.get(url, params=params)
+                resp.raise_for_status()
+                text = resp.text
+            last_err = None
+            break
+        except Exception as e:
+            last_err = e
+            # Backoff a bit
+            time.sleep(0.4 * (attempt + 1))
+
+    if last_err is not None:
+        logger.warning(f"Stooq 获取 {symbol} K线失败: {last_err}")
+        # Return stale cache if we have any.
+        return stale
+
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if len(lines) <= 1:
+        return []
+
+    # Header: Date,Open,High,Low,Close,Volume
+    out: list[KlineData] = []
+    for ln in lines[1:]:
+        parts = ln.split(",")
+        if len(parts) < 6:
+            continue
+        date_s, o, h, l, c, v = parts[:6]
+        if not date_s or date_s == "Date":
+            continue
+        try:
+            out.append(
+                KlineData(
+                    date=date_s,
+                    open=float(o),
+                    close=float(c),
+                    high=float(h),
+                    low=float(l),
+                    volume=float(v) if v else 0,
+                )
+            )
+        except Exception:
+            continue
+    _STOOQ_CACHE[sym] = (now, out)
+    return out
+
+
+def _normalize_yfinance_symbol(symbol: str, market: MarketCode) -> str:
+    sym = (symbol or "").strip()
+    if market == MarketCode.US:
+        return sym.upper().replace(".", "-")
+    if market == MarketCode.HK:
+        if sym.isdigit():
+            return f"{int(sym):04d}.HK"
+        return f"{sym}.HK" if not sym.upper().endswith(".HK") else sym.upper()
+    return sym
+
+
+def _yfinance_period(days: int) -> str:
+    if days <= 30:
+        return "1mo"
+    if days <= 90:
+        return "3mo"
+    if days <= 180:
+        return "6mo"
+    if days <= 365:
+        return "1y"
+    if days <= 730:
+        return "2y"
+    if days <= 1825:
+        return "5y"
+    return "max"
+
+
+def _fetch_yfinance_klines(
+    symbol: str, market: MarketCode, days: int
+) -> list[KlineData]:
+    """Fetch daily kline via yfinance (US/HK fallback when domestic sources fail)."""
+    if market not in (MarketCode.US, MarketCode.HK):
+        return []
+
+    sym = (symbol or "").strip()
+    if not sym:
+        return []
+
+    need_days = max(1, int(days or 1))
+    cache_key = f"{market.value}:{sym.upper()}"
+    now = time.time()
+    cached = _YFINANCE_CACHE.get(cache_key)
+    if (
+        cached
+        and (now - cached[0]) < _YFINANCE_CACHE_TTL_SECONDS
+        and cached[1] >= need_days
+    ):
+        bars = cached[2]
+        return bars[-need_days:] if len(bars) > need_days else bars
+
+    try:
+        import yfinance as yf
+    except ImportError:
+        logger.debug("yfinance 未安装,跳过 yfinance K线回退")
+        return []
+
+    ticker = _normalize_yfinance_symbol(sym, market)
+    period = _yfinance_period(need_days)
+    last_err = None
+    out: list[KlineData] = []
+    for attempt in range(2):
+        try:
+            hist = yf.Ticker(ticker).history(
+                period=period, interval="1d", auto_adjust=True
+            )
+            for idx, row in hist.iterrows():
+                try:
+                    o = float(row["Open"])
+                    c = float(row["Close"])
+                    h = float(row["High"])
+                    l = float(row["Low"])
+                    if not all(math.isfinite(x) for x in (o, c, h, l)):
+                        continue
+                    out.append(
+                        KlineData(
+                            date=idx.strftime("%Y-%m-%d"),
+                            open=o,
+                            close=c,
+                            high=h,
+                            low=l,
+                            volume=float(row.get("Volume") or 0),
+                        )
+                    )
+                except Exception:
+                    continue
+            if out:
+                break
+            last_err = "空响应"
+        except Exception as e:
+            last_err = e
+            time.sleep(0.35 * (attempt + 1))
+
+    if not out:
+        if last_err is not None:
+            logger.warning(
+                f"yfinance 获取 {symbol} K线失败: {last_err}{_source_suffix()}"
+            )
+        stale = _YFINANCE_CACHE.get(cache_key)
+        if stale:
+            bars = stale[2]
+            return bars[-need_days:] if len(bars) > need_days else bars
+        return []
+
+    _YFINANCE_CACHE[cache_key] = (now, len(out), out)
+    return out[-need_days:] if len(out) > need_days else out
+
+
+def _eastmoney_secid(symbol: str, market: MarketCode) -> str:
+    if market == MarketCode.HK:
+        return f"116.{symbol}"
+    if market == MarketCode.US:
+        return f"105.{symbol}"
+    prefix = "1" if is_cn_sh(symbol) else "0"
+    return f"{prefix}.{symbol}"
+
+
+# 指数 secid(东财):指数与个股 secid 前缀规则不同,必须显式映射,否则按个股规则会取错标的。
+# 美股指数东财K线不支持(_fetch_eastmoney_klines 仅 CN/HK),未列入 → get_index_klines 返回空,fail-soft。
+INDEX_SECID: dict[str, str] = {
+    "000300": "1.000300",   # 沪深300
+    "000001": "1.000001",   # 上证指数
+    "399001": "0.399001",   # 深证成指
+    "399006": "0.399006",   # 创业板指
+    "HSI": "100.HSI",       # 恒生指数
+}
 
 
 def get_index_klines(index_code: str, market: MarketCode, days: int = 120) -> list[KlineData]:
@@ -98,6 +380,474 @@ def get_index_klines(index_code: str, market: MarketCode, days: int = 120) -> li
     ]
 
 
+
+def _eastmoney_referer(symbol: str, market: MarketCode) -> str:
+    sym = (symbol or "").strip()
+    if market == MarketCode.US:
+        return f"https://quote.eastmoney.com/us/{sym}.html"
+    if market == MarketCode.HK:
+        return f"https://quote.eastmoney.com/hk/{sym}.html"
+    return "https://quote.eastmoney.com/"
+
+
+def _fetch_eastmoney_klines(
+    symbol: str, market: MarketCode, days: int, *, secid_override: str | None = None
+) -> list[KlineData]:
+    """Fetch daily kline from Eastmoney as CN/HK/US fallback."""
+
+    sym = (symbol or "").strip()
+    if not sym:
+        return []
+    if market not in (MarketCode.CN, MarketCode.HK, MarketCode.US):
+        return []
+
+    need_days = max(1, int(days or 1))
+    # secid 唯一标识标的(指数与个股前缀规则不同);以 secid 作缓存键,
+    # 避免指数与同号个股(如 000001 既是平安银行又是上证指数)缓存串味。
+    secid = secid_override or _eastmoney_secid(sym, market)
+    cache_key = f"{market.value}:{secid}"
+    now = time.time()
+    if now < _EASTMONEY_FAIL_UNTIL.get(cache_key, 0.0):
+        stale = _EASTMONEY_CACHE.get(cache_key)
+        if stale:
+            bars = stale[2]
+            return bars[-need_days:] if len(bars) > need_days else bars
+        return []
+    cached = _EASTMONEY_CACHE.get(cache_key)
+    if (
+        cached
+        and (now - cached[0]) < _EASTMONEY_CACHE_TTL_SECONDS
+        and cached[1] >= need_days
+    ):
+        bars = cached[2]
+        return bars[-need_days:] if len(bars) > need_days else bars
+
+    min_lmt = 120 if market == MarketCode.US else 1200
+    params = {
+        "secid": secid,
+        "klt": "101",  # 1日K
+        "fqt": "1",  # 前复权
+        "lmt": str(min(max(need_days, min_lmt), 20000)),
+        "end": "20500101",
+        "fields1": "f1,f2,f3,f4,f5,f6",
+        "fields2": "f51,f52,f53,f54,f55,f56",
+        "ut": "fa5fd1943c7b386f172d6893dbfba10b",
+    }
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Referer": _eastmoney_referer(sym, market),
+    }
+
+    last_err = None
+    best: list[KlineData] = []
+    for attempt in range(2):
+        _throttle_eastmoney()
+        try:
+            with httpx.Client(
+                follow_redirects=True,
+                timeout=12 + attempt * 6,
+                headers=headers,
+                trust_env=False,  # 行情直连,绕过 env 代理(生产代理会拦 push2his.eastmoney)
+            ) as client:
+                resp = client.get(EASTMONEY_KLINE_URL, params=params)
+                resp.raise_for_status()
+                payload = resp.json()
+
+            raw = (
+                (payload or {}).get("data", {}).get("klines", [])
+                if isinstance(payload, dict)
+                else []
+            )
+            out: list[KlineData] = []
+            for row in raw or []:
+                # row format: "YYYY-MM-DD,open,close,high,low,volume,..."
+                parts = str(row).split(",")
+                if len(parts) < 6:
+                    continue
+                try:
+                    out.append(
+                        KlineData(
+                            date=parts[0],
+                            open=float(parts[1]),
+                            close=float(parts[2]),
+                            high=float(parts[3]),
+                            low=float(parts[4]),
+                            volume=float(parts[5]),
+                        )
+                    )
+                except Exception:
+                    continue
+            if len(out) > len(best):
+                best = out
+            if best:
+                break
+        except Exception as e:
+            last_err = e
+            time.sleep(0.35 * (attempt + 1))
+
+    if not best and last_err is not None:
+        _EASTMONEY_FAIL_UNTIL[cache_key] = now + _EASTMONEY_FAIL_COOLDOWN_S
+        logger.warning(
+            f"Eastmoney 获取 {symbol} K线失败: {last_err}{_source_suffix()}"
+        )
+        stale = _EASTMONEY_CACHE.get(cache_key)
+        if stale:
+            bars = stale[2]
+            return bars[-need_days:] if len(bars) > need_days else bars
+        return []
+
+    _EASTMONEY_FAIL_UNTIL.pop(cache_key, None)
+    _EASTMONEY_CACHE[cache_key] = (now, len(best), best)
+    return best[-need_days:] if len(best) > need_days else best
+
+
+# 东财分钟 K 周期: klt=5/30/60
+_EASTMONEY_INTRADAY_KLT = {
+    "m5": 5,
+    "m30": 30,
+    "m60": 60,
+}
+
+
+def _fetch_eastmoney_intraday_klines(
+    symbol: str,
+    market: MarketCode,
+    interval: str,
+    count: int,
+) -> list[KlineData]:
+    """东财分钟 K 线兜底(CN/HK),腾讯分钟线失败时使用。"""
+    iv = (interval or "m30").lower()
+    klt = _EASTMONEY_INTRADAY_KLT.get(iv)
+    if not klt or market not in (MarketCode.CN, MarketCode.HK):
+        return []
+
+    sym = (symbol or "").strip()
+    if not sym:
+        return []
+
+    need = max(10, min(int(count or 240), 2000))
+    secid = _eastmoney_secid(sym, market)
+    cache_key = f"{market.value}:{secid}:klt{klt}"
+    now = time.time()
+    if now < _EASTMONEY_FAIL_UNTIL.get(cache_key, 0.0):
+        stale = _EASTMONEY_CACHE.get(cache_key)
+        if stale:
+            bars = stale[2]
+            return bars[-need:] if len(bars) > need else bars
+        return []
+    cached = _EASTMONEY_CACHE.get(cache_key)
+    if (
+        cached
+        and (now - cached[0]) < _EASTMONEY_CACHE_TTL_SECONDS
+        and cached[1] >= need
+    ):
+        bars = cached[2]
+        return bars[-need:] if len(bars) > need else bars
+
+    params = {
+        "secid": secid,
+        "klt": str(klt),
+        "fqt": "1",
+        "lmt": str(need),
+        "end": "20500101",
+        "fields1": "f1,f2,f3,f4,f5,f6",
+        "fields2": "f51,f52,f53,f54,f55,f56",
+        "ut": "fa5fd1943c7b386f172d6893dbfba10b",
+    }
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Referer": _eastmoney_referer(sym, market),
+    }
+
+    last_err = None
+    best: list[KlineData] = []
+    for attempt in range(2):
+        _throttle_eastmoney()
+        try:
+            with httpx.Client(
+                follow_redirects=True,
+                timeout=12 + attempt * 6,
+                headers=headers,
+                trust_env=False,
+            ) as client:
+                resp = client.get(EASTMONEY_KLINE_URL, params=params)
+                resp.raise_for_status()
+                payload = resp.json()
+
+            raw = (
+                (payload or {}).get("data", {}).get("klines", [])
+                if isinstance(payload, dict)
+                else []
+            )
+            out: list[KlineData] = []
+            for row in raw or []:
+                parts = str(row).split(",")
+                if len(parts) < 6:
+                    continue
+                try:
+                    out.append(
+                        KlineData(
+                            date=parts[0],
+                            open=float(parts[1]),
+                            close=float(parts[2]),
+                            high=float(parts[3]),
+                            low=float(parts[4]),
+                            volume=float(parts[5]),
+                        )
+                    )
+                except Exception:
+                    continue
+            if len(out) > len(best):
+                best = out
+            if best:
+                break
+        except Exception as e:
+            last_err = e
+            time.sleep(0.35 * (attempt + 1))
+
+    if not best and last_err is not None:
+        _EASTMONEY_FAIL_UNTIL[cache_key] = now + _EASTMONEY_FAIL_COOLDOWN_S
+        logger.warning(
+            f"Eastmoney 获取 {symbol} {iv} K线失败: {last_err}{_source_suffix()}"
+        )
+        stale = _EASTMONEY_CACHE.get(cache_key)
+        if stale:
+            bars = stale[2]
+            return bars[-need:] if len(bars) > need else bars
+        return []
+
+    _EASTMONEY_FAIL_UNTIL.pop(cache_key, None)
+    _EASTMONEY_CACHE[cache_key] = (now, len(best), best)
+    return best[-need:] if len(best) > need else best
+
+
+# Baostock 分钟频率(A 股专用,CN only)
+_BAOSTOCK_INTRADAY_FREQ = {
+    "m5": "5",
+    "m30": "30",
+    "m60": "60",
+}
+_BAOSTOCK_CACHE: dict[str, tuple[float, int, list["KlineData"]]] = {}
+_BAOSTOCK_FAIL_UNTIL: dict[str, float] = {}
+_BAOSTOCK_FAIL_COOLDOWN_S = 120.0
+_BAOSTOCK_LOCK = threading.Lock()
+_BAOSTOCK_LOGGED_IN = False
+
+
+def _baostock_code(symbol: str) -> str | None:
+    """A 股代码 → baostock 格式 sh.600519 / sz.000725 / bj.920xxx。"""
+    sym = (symbol or "").strip()
+    if not sym.isdigit() or len(sym) != 6:
+        return None
+    prefix = get_cn_prefix(sym)
+    return f"{prefix}.{sym}"
+
+
+def _baostock_lookback_days(interval: str, count: int) -> int:
+    """按周期估算 start_date 回溯日历天数。"""
+    iv = (interval or "m30").lower()
+    need = max(10, int(count or 240))
+    if iv == "m5":
+        trading_days = max(3, (need + 47) // 48)
+        return int(trading_days * 1.6) + 5
+    if iv == "m30":
+        trading_days = max(3, (need + 7) // 8)
+        return int(trading_days * 1.6) + 10
+    return 45
+
+
+def _format_baostock_datetime(date: str, time_str: str) -> str:
+    t = (time_str or "").strip()
+    if len(t) >= 12:
+        return f"{date} {t[8:10]}:{t[10:12]}"
+    return date
+
+
+def _baostock_ensure_login() -> bool:
+    global _BAOSTOCK_LOGGED_IN
+    with _BAOSTOCK_LOCK:
+        if _BAOSTOCK_LOGGED_IN:
+            return True
+        try:
+            import baostock as bs
+        except ImportError:
+            logger.debug("baostock 未安装,跳过 Baostock K线回退")
+            return False
+        lg = bs.login()
+        if lg.error_code != "0":
+            logger.warning(f"Baostock login 失败: {lg.error_msg}{_source_suffix()}")
+            return False
+        _BAOSTOCK_LOGGED_IN = True
+        return True
+
+
+def _fetch_baostock_intraday_klines(
+    symbol: str,
+    interval: str,
+    count: int,
+) -> list[KlineData]:
+    """Baostock 分钟 K 线兜底(仅 A 股),东财/腾讯分钟线失败时使用。"""
+    iv = (interval or "m30").lower()
+    freq = _BAOSTOCK_INTRADAY_FREQ.get(iv)
+    code = _baostock_code(symbol)
+    if not freq or not code:
+        return []
+
+    need = max(10, min(int(count or 240), 2000))
+    cache_key = f"CN:{code}:{freq}:{need}"
+    now = time.time()
+    if now < _BAOSTOCK_FAIL_UNTIL.get(cache_key, 0.0):
+        stale = _BAOSTOCK_CACHE.get(cache_key)
+        if stale:
+            bars = stale[2]
+            return bars[-need:] if len(bars) > need else bars
+        return []
+    cached = _BAOSTOCK_CACHE.get(cache_key)
+    if (
+        cached
+        and (now - cached[0]) < _EASTMONEY_CACHE_TTL_SECONDS
+        and cached[1] >= need
+    ):
+        bars = cached[2]
+        return bars[-need:] if len(bars) > need else bars
+
+    if not _baostock_ensure_login():
+        return []
+
+    try:
+        import baostock as bs
+        from datetime import datetime, timedelta
+
+        end = beijing_now().strftime("%Y-%m-%d")
+        start = (beijing_now() - timedelta(days=_baostock_lookback_days(iv, need))).strftime(
+            "%Y-%m-%d"
+        )
+        rs = bs.query_history_k_data_plus(
+            code,
+            "date,time,open,high,low,close,volume",
+            start_date=start,
+            end_date=end,
+            frequency=freq,
+            adjustflag="2",
+        )
+        if rs.error_code != "0":
+            raise RuntimeError(rs.error_msg or rs.error_code)
+
+        out: list[KlineData] = []
+        while rs.error_code == "0" and rs.next():
+            row = rs.get_row_data()
+            if not row or len(row) < 7:
+                continue
+            date_s, time_s, o, h, l, c, v = row[:7]
+            try:
+                out.append(
+                    KlineData(
+                        date=_format_baostock_datetime(date_s, time_s),
+                        open=float(o),
+                        close=float(c),
+                        high=float(h),
+                        low=float(l),
+                        volume=float(v or 0),
+                    )
+                )
+            except Exception:
+                continue
+    except Exception as e:
+        _BAOSTOCK_FAIL_UNTIL[cache_key] = now + _BAOSTOCK_FAIL_COOLDOWN_S
+        logger.warning(
+            f"Baostock 获取 {symbol} {iv} K线失败: {e}{_source_suffix()}"
+        )
+        stale = _BAOSTOCK_CACHE.get(cache_key)
+        if stale:
+            bars = stale[2]
+            return bars[-need:] if len(bars) > need else bars
+        return []
+
+    _BAOSTOCK_FAIL_UNTIL.pop(cache_key, None)
+    _BAOSTOCK_CACHE[cache_key] = (now, len(out), out)
+    return out[-need:] if len(out) > need else out
+
+
+def _fetch_baostock_daily_klines(symbol: str, days: int) -> list[KlineData]:
+    """Baostock 日 K 兜底(仅 A 股),腾讯/东财日 K 失败时使用。"""
+    code = _baostock_code(symbol)
+    if not code:
+        return []
+
+    need = max(1, min(int(days or 60), 5000))
+    cache_key = f"CN:{code}:d:{need}"
+    now = time.time()
+    if now < _BAOSTOCK_FAIL_UNTIL.get(cache_key, 0.0):
+        stale = _BAOSTOCK_CACHE.get(cache_key)
+        if stale:
+            bars = stale[2]
+            return bars[-need:] if len(bars) > need else bars
+        return []
+    cached = _BAOSTOCK_CACHE.get(cache_key)
+    if (
+        cached
+        and (now - cached[0]) < _EASTMONEY_CACHE_TTL_SECONDS
+        and cached[1] >= need
+    ):
+        bars = cached[2]
+        return bars[-need:] if len(bars) > need else bars
+
+    if not _baostock_ensure_login():
+        return []
+
+    try:
+        import baostock as bs
+        from datetime import datetime, timedelta
+
+        end = beijing_now().strftime("%Y-%m-%d")
+        lookback = max(int(need * 1.6) + 30, 365)
+        start = (beijing_now() - timedelta(days=lookback)).strftime("%Y-%m-%d")
+        rs = bs.query_history_k_data_plus(
+            code,
+            "date,open,high,low,close,volume",
+            start_date=start,
+            end_date=end,
+            frequency="d",
+            adjustflag="2",
+        )
+        if rs.error_code != "0":
+            raise RuntimeError(rs.error_msg or rs.error_code)
+
+        out: list[KlineData] = []
+        while rs.error_code == "0" and rs.next():
+            row = rs.get_row_data()
+            if not row or len(row) < 6:
+                continue
+            date_s, o, h, l, c, v = row[:6]
+            try:
+                out.append(
+                    KlineData(
+                        date=date_s,
+                        open=float(o),
+                        close=float(c),
+                        high=float(h),
+                        low=float(l),
+                        volume=float(v or 0),
+                    )
+                )
+            except Exception:
+                continue
+    except Exception as e:
+        _BAOSTOCK_FAIL_UNTIL[cache_key] = now + _BAOSTOCK_FAIL_COOLDOWN_S
+        logger.warning(
+            f"Baostock 获取 {symbol} 日K失败: {e}{_source_suffix()}"
+        )
+        stale = _BAOSTOCK_CACHE.get(cache_key)
+        if stale:
+            bars = stale[2]
+            return bars[-need:] if len(bars) > need else bars
+        return []
+
+    _BAOSTOCK_FAIL_UNTIL.pop(cache_key, None)
+    _BAOSTOCK_CACHE[cache_key] = (now, len(out), out)
+    return out[-need:] if len(out) > need else out
+
+
 @dataclass
 class KlineData:
     """K线数据"""
@@ -108,6 +858,34 @@ class KlineData:
     high: float
     low: float
     volume: float
+
+
+@dataclass
+class IntradayTrendPoint:
+    """当日分时点(逐分钟价格)"""
+
+    time: str
+    price: float
+    avg_price: float | None = None
+    volume: float = 0
+    turnover: float = 0
+
+
+@dataclass
+class IntradayTrendsResult:
+    """当日分时曲线"""
+
+    symbol: str
+    market: str
+    trade_date: str
+    pre_close: float | None
+    points: list[IntradayTrendPoint]
+    updated_at: str
+
+
+_INTRADAY_TRENDS_CACHE: dict[str, tuple[float, IntradayTrendsResult]] = {}
+_INTRADAY_TRENDS_TTL_TRADING_S = 15.0
+_INTRADAY_TRENDS_TTL_CLOSED_S = 300.0
 
 
 @dataclass
@@ -394,6 +1172,357 @@ def _find_cross_days(
     return None
 
 
+# 腾讯 gtimg 在批量/并发突发下会限流回空 body —— 进程级最小间隔节流 + 重试退避兜底。
+_TENCENT_MIN_INTERVAL_S = 0.15
+_TENCENT_THROTTLE_LOCK = threading.Lock()
+_tencent_last_call = [0.0]
+
+
+def _throttle_tencent() -> None:
+    """进程级限速:保证腾讯行情请求间隔 ≥ _TENCENT_MIN_INTERVAL_S,平滑顺序/并发突发。"""
+    with _TENCENT_THROTTLE_LOCK:
+        wait = _TENCENT_MIN_INTERVAL_S - (time.time() - _tencent_last_call[0])
+        if wait > 0:
+            time.sleep(wait)
+        _tencent_last_call[0] = time.time()
+
+
+# 东方财富 push2his 在批量突发下会连接级丢弃(Server disconnected) —— 同样做进程级节流。
+_EASTMONEY_MIN_INTERVAL_S = 0.35
+_EASTMONEY_THROTTLE_LOCK = threading.Lock()
+_eastmoney_last_call = [0.0]
+
+
+def _throttle_eastmoney() -> None:
+    """进程级限速:东方财富兜底请求间隔 ≥ _EASTMONEY_MIN_INTERVAL_S,缓解批量突发被连接级拒绝。"""
+    with _EASTMONEY_THROTTLE_LOCK:
+        wait = _EASTMONEY_MIN_INTERVAL_S - (time.time() - _eastmoney_last_call[0])
+        if wait > 0:
+            time.sleep(wait)
+        _eastmoney_last_call[0] = time.time()
+
+
+_INTRADAY_INTERVAL_MAP = {
+    "m5": ("m5", "qfqm5", 240),
+    "m30": ("m30", "qfqm30", 240),
+    "m60": ("m60", "qfqm60", 240),
+}
+
+
+def _fetch_tencent_klines_interval(
+    symbol: str,
+    market: MarketCode,
+    interval: str,
+    count: int,
+) -> list[KlineData]:
+    """腾讯 K 线：day / m5 / m30 等周期。"""
+    tencent_sym = _tencent_symbol(symbol, market)
+    iv = (interval or "day").lower()
+    if iv == "day":
+        param_iv = "day"
+        var_name = "kline_dayqfq"
+        data_keys = ("day", "qfqday")
+    else:
+        mapped = _INTRADAY_INTERVAL_MAP.get(iv)
+        if not mapped:
+            return []
+        param_iv, qfq_key, default_count = mapped
+        count = min(max(10, int(count or default_count)), 640)
+        var_name = f"kline_{qfq_key}"
+        data_keys = (param_iv, qfq_key)
+
+    params = {
+        "param": f"{tencent_sym},{param_iv},,,{count},qfq",
+        "_var": var_name,
+    }
+    klines: list[KlineData] = []
+    last_err = None
+    for attempt in range(3):
+        _throttle_tencent()
+        try:
+            with httpx.Client(
+                follow_redirects=True, timeout=10 + attempt * 4, trust_env=False
+            ) as client:
+                resp = client.get(TENCENT_KLINE_URL, params=params)
+                text = resp.text
+            klines = _parse_tencent_kline_text(
+                text, tencent_sym, data_keys=data_keys
+            )
+            if klines:
+                break
+            last_err = "空响应"
+        except Exception as e:
+            last_err = e
+        if attempt < 2:
+            time.sleep(0.4 * (attempt + 1) + random.uniform(0, 0.25))
+
+    if not klines and last_err is not None:
+        logger.warning(
+            f"腾讯 {param_iv} K线获取失败(已重试)symbol={symbol}: {last_err}{_source_suffix()}"
+        )
+    return klines
+
+
+def _fetch_tencent_klines(
+    symbol: str, market: MarketCode, days: int
+) -> list[KlineData]:
+    """腾讯主路径取日K:进程级节流 + 空响应/异常退避重试(gtimg 批量突发常限流回空 body,重试可自愈)。"""
+    return _fetch_tencent_klines_interval(symbol, market, "day", days)
+
+
+def _intraday_trends_cache_ttl(market: MarketCode) -> float:
+    try:
+        md = MARKETS.get(market)
+        if md and md.is_trading_time():
+            return _INTRADAY_TRENDS_TTL_TRADING_S
+    except Exception:
+        pass
+    return _INTRADAY_TRENDS_TTL_CLOSED_S
+
+
+def _parse_tencent_minute_time(trade_date: str, hhmm: str) -> str | None:
+    td = (trade_date or "").strip()
+    hm = (hhmm or "").strip()
+    if len(hm) < 4 or not hm[:4].isdigit():
+        return None
+    hh, mm = hm[:2], hm[2:4]
+    if len(td) == 8 and td.isdigit():
+        td = f"{td[:4]}-{td[4:6]}-{td[6:8]}"
+    if td and len(td) >= 10 and td[4] == "-":
+        return f"{td[:10]} {hh}:{mm}"
+    today = beijing_now().strftime("%Y-%m-%d")
+    return f"{today} {hh}:{mm}"
+
+
+def _fetch_tencent_intraday_trends(
+    symbol: str, market: MarketCode
+) -> IntradayTrendsResult | None:
+    """腾讯当日分时(逐分钟),CN/HK/US 通用。"""
+    tencent_sym = _tencent_symbol(symbol, market)
+    params = {"code": tencent_sym}
+    last_err = None
+    for attempt in range(3):
+        _throttle_tencent()
+        try:
+            with httpx.Client(
+                follow_redirects=True, timeout=10 + attempt * 4, trust_env=False
+            ) as client:
+                resp = client.get(TENCENT_MINUTE_URL, params=params)
+                payload = resp.json()
+            if not isinstance(payload, dict) or payload.get("code") not in (0, None):
+                last_err = payload.get("msg") or "无效响应"
+                continue
+            block = (payload.get("data") or {}).get(tencent_sym) or {}
+            minute_block = block.get("data") or {}
+            raw_rows = minute_block.get("data") or []
+            trade_date = str(minute_block.get("date") or "").strip()
+            qt_row = (block.get("qt") or {}).get(tencent_sym) or []
+            pre_close = None
+            if isinstance(qt_row, list) and len(qt_row) > 4:
+                try:
+                    pre_close = float(qt_row[4])
+                except (TypeError, ValueError):
+                    pre_close = None
+            points: list[IntradayTrendPoint] = []
+            prev_cum_volume = 0.0
+            for row in raw_rows or []:
+                parts = str(row).split()
+                if len(parts) < 2:
+                    continue
+                t = _parse_tencent_minute_time(trade_date, parts[0])
+                if not t:
+                    continue
+                try:
+                    price = float(parts[1])
+                    cum_volume = float(parts[2]) if len(parts) > 2 else 0.0
+                    turnover = float(parts[3]) if len(parts) > 3 else 0.0
+                except (TypeError, ValueError):
+                    continue
+                volume = cum_volume
+                if prev_cum_volume > 0 and cum_volume >= prev_cum_volume:
+                    volume = cum_volume - prev_cum_volume
+                prev_cum_volume = cum_volume
+                avg_price = None
+                if cum_volume > 0 and turnover > 0:
+                    # 腾讯分时 turnover/volume 为累计值,均价用累计额/累计量
+                    lot_size = 100.0 if market in (MarketCode.CN, MarketCode.HK) else 1.0
+                    shares = cum_volume * lot_size
+                    if shares > 0:
+                        avg_price = turnover / shares
+                points.append(
+                    IntradayTrendPoint(
+                        time=t,
+                        price=price,
+                        avg_price=avg_price,
+                        volume=volume,
+                        turnover=turnover,
+                    )
+                )
+            if not trade_date and points:
+                trade_date = points[0].time.split(" ", 1)[0]
+            if len(trade_date) == 8 and trade_date.isdigit():
+                trade_date = f"{trade_date[:4]}-{trade_date[4:6]}-{trade_date[6:8]}"
+            if not points:
+                last_err = "空分时"
+                continue
+            now_iso = beijing_now().isoformat(timespec="seconds")
+            return IntradayTrendsResult(
+                symbol=symbol,
+                market=market.value,
+                trade_date=trade_date or beijing_now().strftime("%Y-%m-%d"),
+                pre_close=pre_close,
+                points=points,
+                updated_at=now_iso,
+            )
+        except Exception as e:
+            last_err = e
+        if attempt < 2:
+            time.sleep(0.35 * (attempt + 1) + random.uniform(0, 0.2))
+    if last_err is not None:
+        logger.warning(
+            f"腾讯分时获取失败 symbol={symbol}: {last_err}{_source_suffix()}"
+        )
+    return None
+
+
+def _fetch_eastmoney_intraday_trends(
+    symbol: str, market: MarketCode
+) -> IntradayTrendsResult | None:
+    """东财当日分时兜底(CN/HK)。"""
+    if market not in (MarketCode.CN, MarketCode.HK):
+        return None
+    sym = (symbol or "").strip()
+    if not sym:
+        return None
+    secid = _eastmoney_secid(sym, market)
+    params = {
+        "secid": secid,
+        "fields1": "f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13",
+        "fields2": "f51,f52,f53,f54,f55,f56,f57,f58",
+        "iscr": "0",
+        "ndays": "1",
+    }
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Referer": _eastmoney_referer(sym, market),
+    }
+    last_err = None
+    for attempt in range(2):
+        _throttle_eastmoney()
+        try:
+            with httpx.Client(
+                follow_redirects=True,
+                timeout=12 + attempt * 6,
+                headers=headers,
+                trust_env=False,
+            ) as client:
+                resp = client.get(EASTMONEY_TRENDS_URL, params=params)
+                resp.raise_for_status()
+                payload = resp.json()
+            data = (payload or {}).get("data") if isinstance(payload, dict) else None
+            if not isinstance(data, dict):
+                last_err = "无效响应"
+                continue
+            pre_close = None
+            try:
+                if data.get("preClose") is not None:
+                    pre_close = float(data["preClose"])
+            except (TypeError, ValueError):
+                pre_close = None
+            points: list[IntradayTrendPoint] = []
+            trade_date = ""
+            for row in data.get("trends") or []:
+                parts = str(row).split(",")
+                if len(parts) < 6:
+                    continue
+                t = parts[0].strip()
+                if not trade_date and " " in t:
+                    trade_date = t.split(" ", 1)[0]
+                try:
+                    price = float(parts[2])
+                    volume = float(parts[5]) if len(parts) > 5 else 0.0
+                    turnover = float(parts[6]) if len(parts) > 6 else 0.0
+                    avg_price = float(parts[7]) if len(parts) > 7 and parts[7] else None
+                except (TypeError, ValueError):
+                    continue
+                points.append(
+                    IntradayTrendPoint(
+                        time=t,
+                        price=price,
+                        avg_price=avg_price,
+                        volume=volume,
+                        turnover=turnover,
+                    )
+                )
+            if not points:
+                last_err = "空分时"
+                continue
+            now_iso = beijing_now().isoformat(timespec="seconds")
+            return IntradayTrendsResult(
+                symbol=symbol,
+                market=market.value,
+                trade_date=trade_date or beijing_now().strftime("%Y-%m-%d"),
+                pre_close=pre_close,
+                points=points,
+                updated_at=now_iso,
+            )
+        except Exception as e:
+            last_err = e
+            time.sleep(0.35 * (attempt + 1))
+    if last_err is not None:
+        logger.warning(
+            f"东财分时获取失败 symbol={symbol}: {last_err}{_source_suffix()}"
+        )
+    return None
+
+
+def _parse_tencent_kline_text(
+    text: str,
+    tencent_sym: str,
+    data_keys: tuple[str, ...] = ("day", "qfqday"),
+) -> list[KlineData]:
+    """解析腾讯 K 线 JS 变量响应(kline_dayqfq={...})为 KlineData;空/异常返回 []。"""
+    if not text or "=" not in text:
+        return []
+    json_str = text.split("=", 1)[1].strip()
+    if json_str.endswith(";"):
+        json_str = json_str[:-1]
+    try:
+        data = json.loads(json_str)
+    except Exception:
+        return []
+    raw_data = data.get("data", {}) if isinstance(data, dict) else {}
+    day_data = []
+    if isinstance(raw_data, dict):
+        stock_data = raw_data.get(tencent_sym, {})
+        if isinstance(stock_data, dict):
+            day_data = []
+            for key in data_keys:
+                raw = stock_data.get(key)
+                if raw:
+                    day_data = raw
+                    break
+    elif isinstance(raw_data, list):
+        day_data = raw_data
+    out: list[KlineData] = []
+    for item in day_data or []:
+        if len(item) >= 5:
+            try:
+                out.append(
+                    KlineData(
+                        date=item[0],
+                        open=float(item[1]),
+                        close=float(item[2]),
+                        high=float(item[3]),
+                        low=float(item[4]),
+                        volume=float(item[5]) if len(item) > 5 else 0,
+                    )
+                )
+            except Exception:
+                continue
+    return out
+
+
 class KlineCollector:
     """K线数据采集器（腾讯 API）"""
 
@@ -412,22 +1541,32 @@ class KlineCollector:
         # 1) 快路径:命中新鲜正缓存,无需加锁
         hit = self._cache_hit(cache_key, need)
         if hit is not None:
-            return hit
+            return _slice_klines(hit, need)
 
         # 2) 同标的并发合并:仅一个线程实际联网,其余等待后复用结果
         with _get_fetch_lock(cache_key):
             hit = self._cache_hit(cache_key, need)
             if hit is not None:
-                return hit
+                return _slice_klines(hit, need)
 
             now = time.time()
             # 3) 负缓存:刚失败过的标的,冷却窗口内返回陈旧/空,不再联网
             if now < _FAIL_UNTIL.get(cache_key, 0.0):
                 stale = _KLINE_CACHE.get(cache_key)
                 bars = stale[2] if stale else []
-                return bars[-need:] if len(bars) > need else bars
+                if not (
+                    (
+                        self.market == MarketCode.US
+                        and _us_kline_clearly_insufficient(bars, need)
+                    )
+                    or (
+                        self.market == MarketCode.CN
+                        and _cn_kline_insufficient_for_need(bars, need)
+                    )
+                ):
+                    return _slice_klines(bars, need)
 
-            klines = self._fetch_all_sources(symbol, days)
+            klines = _filter_valid_klines(self._fetch_all_sources(symbol, days))
             if klines and len(klines) >= need:
                 # 成功且条数足够:固化正缓存并清除冷却标记
                 _KLINE_CACHE[cache_key] = (now, len(klines), list(klines))
@@ -436,10 +1575,19 @@ class KlineCollector:
                 # 空 或 拿到部分但不足 need(常见:HK 腾讯不足 + eastmoney 补全失败,
                 # 正缓存因 count<need 永不命中 → 每轮重打补全源刷屏)→ 固化冷却。
                 # 部分结果仍缓存下来,冷却窗口内直接服务,避免反复联网。
-                if klines:
+                # 美股腾讯 1-2 条脏数据除外:不缓存、不长期负缓存,便于 yfinance 兜底重试。
+                us_junk = (
+                    self.market == MarketCode.US
+                    and klines
+                    and _us_kline_clearly_insufficient(klines, need)
+                )
+                if klines and not us_junk:
                     _KLINE_CACHE[cache_key] = (now, len(klines), list(klines))
-                _FAIL_UNTIL[cache_key] = now + _fail_cooldown(self.market)
-            return klines[-need:] if len(klines) > need else klines
+                if not klines or us_junk:
+                    _FAIL_UNTIL[cache_key] = now + min(_fail_cooldown(self.market), 15.0)
+                else:
+                    _FAIL_UNTIL[cache_key] = now + _fail_cooldown(self.market)
+            return _slice_klines(klines, need)
 
     def _cache_hit(self, cache_key: str, need: int) -> list[KlineData] | None:
         """命中新鲜正缓存(TTL 内且条数足够)则返回切片,否则 None。"""
@@ -630,9 +1778,51 @@ class KlineCollector:
             kline_pattern=kline_pattern,
         )
 
+    def get_intraday_klines(
+        self,
+        symbol: str,
+        interval: str = "m30",
+        count: int = 240,
+    ) -> list[KlineData]:
+        """获取分钟级 K 线（m5/m30），用于多级别缠论分析。"""
+        iv = (interval or "m30").lower()
+        if iv not in _INTRADAY_INTERVAL_MAP:
+            return []
+        if self.market not in (MarketCode.CN, MarketCode.HK):
+            # 美股分钟线暂用日 K 降级
+            need = max(30, min(int(count or 60), 120))
+            daily = self.get_klines(symbol, days=need)
+            return daily[-need:] if daily else []
+        cache_key = f"{self.market.value}:{symbol}:{iv}:{count}"
+        now = time.time()
+        cached = _KLINE_CACHE.get(cache_key)
+        need = max(10, int(count or 240))
+        if cached and (now - cached[0]) < _KLINE_TTL_TRADING_S and cached[1] >= need:
+            bars = cached[2]
+            return bars[-need:] if len(bars) > need else bars
+        with _get_fetch_lock(cache_key):
+            cached = _KLINE_CACHE.get(cache_key)
+            if cached and (now - cached[0]) < _KLINE_TTL_TRADING_S and cached[1] >= need:
+                bars = cached[2]
+                return bars[-need:] if len(bars) > need else bars
+            bars = _fetch_tencent_klines_interval(symbol, self.market, iv, need)
+            if len(bars) < need:
+                em = _fetch_eastmoney_intraday_klines(
+                    symbol, self.market, iv, need
+                )
+                if len(em) > len(bars):
+                    bars = em
+            if len(bars) < need and self.market == MarketCode.CN:
+                bs_bars = _fetch_baostock_intraday_klines(symbol, iv, need)
+                if len(bs_bars) > len(bars):
+                    bars = bs_bars
+            if bars:
+                _KLINE_CACHE[cache_key] = (time.time(), len(bars), list(bars))
+            return bars[-need:] if len(bars) > need else bars
+
     def get_kline_summary(self, symbol: str) -> dict:
         """获取 K 线摘要（用于 prompt 和前端展示）"""
-        klines = self.get_klines(symbol, days=120)
+        klines = _filter_valid_klines(self.get_klines(symbol, days=120))
         if not klines:
             return {"error": "无K线数据"}
         indicators = self.get_technical_indicators(klines=klines)
@@ -691,7 +1881,7 @@ class KlineCollector:
 
         # 布林带状态
         boll_status = None
-        last_close = klines[-1].close if klines else None
+        last_close = _finite_float(klines[-1].close) if klines else None
         if last_close and indicators.boll_upper and indicators.boll_lower:
             if last_close > indicators.boll_upper:
                 boll_status = "突破上轨"
@@ -708,7 +1898,7 @@ class KlineCollector:
         last_date = klines[-1].date if klines else None
         now = datetime.now(timezone.utc).isoformat()
 
-        return {
+        summary = {
             # meta
             "timeframe": "1d",
             "computed_at": now,
@@ -773,3 +1963,38 @@ class KlineCollector:
             # K线形态
             "kline_pattern": indicators.kline_pattern,
         }
+        return _sanitize_json_floats(summary)
+
+    def get_intraday_trends(self, symbol: str) -> IntradayTrendsResult:
+        """获取当日分时曲线(逐分钟),交易时段短 TTL 缓存。"""
+        sym = (symbol or "").strip()
+        cache_key = f"trends:{self.market.value}:{sym}"
+        ttl = _intraday_trends_cache_ttl(self.market)
+        now = time.time()
+        cached = _INTRADAY_TRENDS_CACHE.get(cache_key)
+        if cached and (now - cached[0]) < ttl:
+            return cached[1]
+
+        with _get_fetch_lock(cache_key):
+            cached = _INTRADAY_TRENDS_CACHE.get(cache_key)
+            if cached and (time.time() - cached[0]) < ttl:
+                return cached[1]
+
+            result = _fetch_tencent_intraday_trends(sym, self.market)
+            if result is None or len(result.points) < 2:
+                em = _fetch_eastmoney_intraday_trends(sym, self.market)
+                if em is not None and (
+                    result is None or len(em.points) > len(result.points)
+                ):
+                    result = em
+            if result is None:
+                result = IntradayTrendsResult(
+                    symbol=sym,
+                    market=self.market.value,
+                    trade_date=beijing_now().strftime("%Y-%m-%d"),
+                    pre_close=None,
+                    points=[],
+                    updated_at=beijing_now().isoformat(timespec="seconds"),
+                )
+            _INTRADAY_TRENDS_CACHE[cache_key] = (time.time(), result)
+            return result

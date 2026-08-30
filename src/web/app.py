@@ -26,18 +26,23 @@ from src.web.api import (
     dashboard,
     paper_trading,
     chat,
+    local_skills,
+    mcp,
+    backtest,
+    trade_records,
 )
 from src.web.api import factors
 from src.web.api import health
 from src.web.api import insights
 from src.web.api import pats
 from src.web.api import mcp
+from src.web.api import mcp_tools
 from src.web.api.auth import get_current_user
 from src.web.api.settings import get_app_version
 from src.web.response import ResponseWrapperMiddleware
 
 app = FastAPI(
-    title="PanWatch API",
+    title="AlphaMind API",
     version="0.1.0",
     redirect_slashes=False,  # 避免重定向丢失 Authorization header
 )
@@ -200,6 +205,27 @@ def oauth_protected_resource_metadata(request: Request, _resource_path: str = ""
         "authorization_servers": [],
         "bearer_methods_supported": ["header"],
     }
+app.include_router(
+    local_skills.router,
+    prefix="/api/local-skills",
+    tags=["local-skills"],
+    dependencies=protected,
+)
+app.include_router(
+    backtest.router,
+    prefix="/api/backtest",
+    tags=["backtest"],
+    dependencies=protected,
+)
+app.include_router(
+    trade_records.router,
+    prefix="/api/trade-records",
+    tags=["trade-records"],
+    dependencies=protected,
+)
+
+# dev 工具型 MCP 网关:Bearer/Basic 用户鉴权 + 49 个结构化工具(读写分离、风险分级)
+app.include_router(mcp_tools.router, prefix="/api/mcp", tags=["mcp-tools"])
 
 
 @app.get("/api/health")

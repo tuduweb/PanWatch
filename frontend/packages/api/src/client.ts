@@ -94,4 +94,51 @@ export async function fetchAPI<T>(path: string, options?: ApiRequestOptions): Pr
 
 export const apiClient = {
   request: fetchAPI,
+  fetchFormData,
+}
+
+/** 上传 FormData（multipart/form-data），不设 Content-Type 让浏览器自动处理 boundary */
+export async function fetchFormData<T>(path: string, formData: FormData, options?: { timeoutMs?: number }): Promise<T> {
+  const headers: Record<string, string> = {}
+  const token = getToken()
+  if (token) headers['Authorization'] = `Bearer ${token}`
+  // 不设 Content-Type，浏览器自动设 multipart boundary
+
+  const timeoutController = new AbortController()
+  const timeoutMs = typeof options?.timeoutMs === 'number' && options.timeoutMs > 0
+    ? options.timeoutMs
+    : 60000 // 文件上传默认 60s
+  const timeoutId = window.setTimeout(() => timeoutController.abort(), timeoutMs)
+
+  let res: Response
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      method: 'POST',
+      headers,
+      body: formData,
+      signal: timeoutController.signal,
+    })
+  } catch (error: any) {
+    if (error?.name === 'AbortError') {
+      throw new Error('请求超时，请稍后重试')
+    }
+    throw error
+  } finally {
+    window.clearTimeout(timeoutId)
+  }
+
+  if (res.status === 401) {
+    logout()
+    throw new Error('登录已过期')
+  }
+
+  const body: ApiResponse<T> = await res.json().catch(() => ({
+    code: res.status,
+    data: null as T,
+    message: `HTTP ${res.status}`,
+  }))
+  if (body.code !== 0 || body.success === false) {
+    throw new Error(body.message || `HTTP ${res.status}`)
+  }
+  return body.data
 }
