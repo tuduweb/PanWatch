@@ -21,8 +21,9 @@ PAT_PREFIX = "pwmcp_"
 PAT_RANDOM_BYTES = 32          # token_urlsafe 后约 43 字符,256bit 熵
 PAT_DISPLAY_PREFIX_LEN = 14    # 明文前 14 字符,如 pwmcp_a1b2c3d4
 
-# MCP scope(全只读)
+# MCP scope:read 只读工具;write 允许写工具(导入确认/批量写入/生成复盘)
 SCOPE_MCP_READ = "mcp:read"
+SCOPE_MCP_WRITE = "mcp:write"
 
 
 def hash_token(token: str) -> str:

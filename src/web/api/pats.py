@@ -12,14 +12,14 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from src.core.pat import SCOPE_MCP_READ, generate_pat
+from src.core.pat import SCOPE_MCP_READ, SCOPE_MCP_WRITE, generate_pat
 from src.web.database import get_db
 from src.web.models import PersonalAccessToken
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-_ALLOWED_SCOPES = {SCOPE_MCP_READ}
+_ALLOWED_SCOPES = {SCOPE_MCP_READ, SCOPE_MCP_WRITE}
 
 
 class CreatePatBody(BaseModel):

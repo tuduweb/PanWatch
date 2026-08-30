@@ -1999,6 +1999,103 @@ def _m127_trade_records_and_recognition(conn: Connection) -> None:
     )
 
 
+def _m129_trade_import_fields(conn: Connection) -> None:
+    """TradeRecord 交割单/流水导入字段 + TradeImportBatch 批次表(阶段二)。"""
+    fields = [
+        ("settlement_date", "ALTER TABLE trade_records ADD COLUMN settlement_date TIMESTAMP"),
+        ("currency", "ALTER TABLE trade_records ADD COLUMN currency VARCHAR DEFAULT ''"),
+        ("gross_amount", "ALTER TABLE trade_records ADD COLUMN gross_amount FLOAT"),
+        ("net_amount", "ALTER TABLE trade_records ADD COLUMN net_amount FLOAT"),
+        ("commission", "ALTER TABLE trade_records ADD COLUMN commission FLOAT DEFAULT 0.0"),
+        ("stamp_tax", "ALTER TABLE trade_records ADD COLUMN stamp_tax FLOAT DEFAULT 0.0"),
+        ("transfer_fee", "ALTER TABLE trade_records ADD COLUMN transfer_fee FLOAT DEFAULT 0.0"),
+        ("other_fee", "ALTER TABLE trade_records ADD COLUMN other_fee FLOAT DEFAULT 0.0"),
+        ("trade_no", "ALTER TABLE trade_records ADD COLUMN trade_no VARCHAR"),
+        ("order_no", "ALTER TABLE trade_records ADD COLUMN order_no VARCHAR"),
+        ("raw_payload", "ALTER TABLE trade_records ADD COLUMN raw_payload JSON"),
+        ("sync_status", "ALTER TABLE trade_records ADD COLUMN sync_status VARCHAR DEFAULT 'none'"),
+    ]
+    for col, ddl in fields:
+        _add_column_if_missing(conn, "trade_records", col, ddl)
+
+    conn.execute(
+        text(
+            """
+    CREATE TABLE IF NOT EXISTS trade_import_batches (
+        id VARCHAR PRIMARY KEY,
+        account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        filename VARCHAR DEFAULT '',
+        profile VARCHAR DEFAULT 'generic_cn',
+        status VARCHAR DEFAULT 'preview',
+        rows JSON DEFAULT '[]',
+        warnings JSON DEFAULT '[]',
+        stats JSON DEFAULT '{}',
+        error_message TEXT,
+        confirmed_at DATETIME,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+    """
+        )
+    )
+    _create_index_if_missing(
+        conn,
+        "ix_trade_import_batch_account",
+        "CREATE INDEX ix_trade_import_batch_account ON trade_import_batches(account_id, created_at)",
+    )
+
+
+def _m130_portfolio_reviews(conn: Connection) -> None:
+    """每日持仓复盘表 + 个股截面表(阶段二)。"""
+    conn.execute(
+        text(
+            """
+    CREATE TABLE IF NOT EXISTS portfolio_daily_reviews (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        review_date DATE NOT NULL,
+        account_id INTEGER REFERENCES accounts(id) ON DELETE CASCADE,
+        metrics JSON DEFAULT '{}',
+        ai_summary TEXT DEFAULT '',
+        status VARCHAR DEFAULT 'ready',
+        error_message TEXT,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        CONSTRAINT uq_review_date_account UNIQUE (review_date, account_id)
+    )
+    """
+        )
+    )
+    conn.execute(
+        text(
+            """
+    CREATE TABLE IF NOT EXISTS portfolio_daily_review_positions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        review_id INTEGER NOT NULL REFERENCES portfolio_daily_reviews(id) ON DELETE CASCADE,
+        symbol VARCHAR NOT NULL,
+        market VARCHAR NOT NULL DEFAULT 'CN',
+        name VARCHAR DEFAULT '',
+        quantity INTEGER DEFAULT 0,
+        close_price FLOAT,
+        prev_close FLOAT,
+        market_value FLOAT,
+        currency VARCHAR DEFAULT 'CNY',
+        market_value_cny FLOAT,
+        day_pnl FLOAT,
+        day_pnl_pct FLOAT,
+        total_pnl FLOAT,
+        weight_pct FLOAT,
+        contribution VARCHAR DEFAULT '',
+        trades_json JSON DEFAULT [],
+        extra JSON DEFAULT '{}'
+    )
+    """
+        )
+    )
+    _create_index_if_missing(
+        conn,
+        "ix_pdr_positions_review",
+        "CREATE INDEX ix_pdr_positions_review ON portfolio_daily_review_positions(review_id)",
+    )
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(101, "agent_config_kind_and_visibility", _m101_agent_config_kind),
     Migration(102, "backfill_agent_kind_data", _m102_backfill_agent_kind),
@@ -2028,6 +2125,8 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(126, "backtest_runs_table", _m126_backtest_runs_table),
     Migration(127, "trade_records_and_recognition", _m127_trade_records_and_recognition),
     Migration(128, "pat_and_mcp_tables", _m128_pat_and_mcp_tables),
+    Migration(129, "trade_import_fields_and_batches", _m129_trade_import_fields),
+    Migration(130, "portfolio_daily_reviews", _m130_portfolio_reviews),
 )
 
 

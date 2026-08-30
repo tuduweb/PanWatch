@@ -30,6 +30,8 @@ from src.web.api import (
     mcp,
     backtest,
     trade_records,
+    trade_imports,
+    portfolio_reviews,
 )
 from src.web.api import factors
 from src.web.api import health
@@ -221,6 +223,18 @@ app.include_router(
     trade_records.router,
     prefix="/api/trade-records",
     tags=["trade-records"],
+    dependencies=protected,
+)
+app.include_router(
+    trade_imports.router,
+    prefix="/api/trade-imports",
+    tags=["trade-imports"],
+    dependencies=protected,
+)
+app.include_router(
+    portfolio_reviews.router,
+    prefix="/api/portfolio",
+    tags=["portfolio-reviews"],
     dependencies=protected,
 )
 

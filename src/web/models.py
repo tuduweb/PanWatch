@@ -6,6 +6,7 @@ from sqlalchemy import (
     Float,
     Boolean,
     DateTime,
+    Date,
     JSON,
     ForeignKey,
     UniqueConstraint,
@@ -1301,6 +1302,19 @@ class TradeRecord(Base):
     import_id = Column(String, nullable=True)  # 导入去重 ID（如 txn_001）
     position_id = Column(Integer, nullable=True)  # 关联的持仓 ID（可选）
     traded_at = Column(DateTime, nullable=False)  # 成交时间
+    # ── 交割单/流水导入字段(阶段二) ──
+    settlement_date = Column(DateTime, nullable=True)  # 交割/清算日期
+    currency = Column(String, default="")  # 原币种(CNY/HKD/USD)
+    gross_amount = Column(Float, nullable=True)  # 成交金额(不含费)
+    net_amount = Column(Float, nullable=True)  # 发生金额(含费净额)
+    commission = Column(Float, default=0.0)  # 佣金
+    stamp_tax = Column(Float, default=0.0)  # 印花税
+    transfer_fee = Column(Float, default=0.0)  # 过户费
+    other_fee = Column(Float, default=0.0)  # 其他费用
+    trade_no = Column(String, nullable=True)  # 合同/成交编号
+    order_no = Column(String, nullable=True)  # 订单编号
+    raw_payload = Column(JSON, nullable=True)  # 原始行数据(便于审计/回溯)
+    sync_status = Column(String, default="none")  # none/synced/failed —— 是否已同步持仓/资金
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
@@ -1321,3 +1335,77 @@ class TradeRecognitionBatch(Base):
     raw_result = Column(JSON, default={})  # AI 原始识别结果
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class TradeImportBatch(Base):
+    """交易/交割文件导入批次(解析预览 -> 用户确认 -> 入库同步)。"""
+
+    __tablename__ = "trade_import_batches"
+    __table_args__ = (Index("ix_trade_import_batch_account", "account_id", "created_at"),)
+
+    id = Column(String, primary_key=True)  # UUID
+    account_id = Column(Integer, ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False)
+    filename = Column(String, default="")  # 原始文件名
+    profile = Column(String, default="generic_cn")  # 解析 profile(通用中文列名映射)
+    status = Column(String, default="preview")  # preview/confirmed/discarded/failed
+    rows = Column(JSON, default=[])  # 解析规范化后的行(含 warnings)
+    warnings = Column(JSON, default=[])  # 文件级 warnings(编码/缺列等)
+    stats = Column(JSON, default={})  # 确认后统计 {created, skipped, updated, errors}
+    error_message = Column(Text, nullable=True)
+    confirmed_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+class PortfolioDailyReview(Base):
+    """每日持仓复盘(按 review_date + account 组合唯一;account_id 为空表示全账户)。"""
+
+    __tablename__ = "portfolio_daily_reviews"
+    __table_args__ = (
+        UniqueConstraint("review_date", "account_id", name="uq_review_date_account"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    review_date = Column(Date, nullable=False)  # 复盘的自然日
+    account_id = Column(
+        Integer, ForeignKey("accounts.id", ondelete="CASCADE"), nullable=True
+    )  # NULL = 全账户汇总
+    metrics = Column(JSON, default={})  # 组合级指标(总市值/当日盈亏/集中度等)
+    positions = relationship(
+        "PortfolioDailyReviewPosition",
+        back_populates="review",
+        cascade="all, delete-orphan",
+    )
+    ai_summary = Column(Text, default="")  # AI 生成的固定结构摘要
+    status = Column(String, default="ready")  # ready/failed
+    error_message = Column(Text, nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+class PortfolioDailyReviewPosition(Base):
+    """复盘单日的个股截面(市值/当日盈亏/贡献拖累)。"""
+
+    __tablename__ = "portfolio_daily_review_positions"
+    __table_args__ = (Index("ix_pdr_positions_review", "review_id"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    review_id = Column(
+        Integer, ForeignKey("portfolio_daily_reviews.id", ondelete="CASCADE"), nullable=False
+    )
+    symbol = Column(String, nullable=False)
+    market = Column(String, nullable=False, default="CN")
+    name = Column(String, default="")
+    quantity = Column(Integer, default=0)
+    close_price = Column(Float, nullable=True)
+    prev_close = Column(Float, nullable=True)
+    market_value = Column(Float, nullable=True)  # 以账户币种计
+    currency = Column(String, default="CNY")
+    market_value_cny = Column(Float, nullable=True)  # 统一折算 CNY 便于汇总
+    day_pnl = Column(Float, nullable=True)  # 当日盈亏(持仓视角,原币种)
+    day_pnl_pct = Column(Float, nullable=True)
+    total_pnl = Column(Float, nullable=True)  # 累计盈亏(相对成本)
+    weight_pct = Column(Float, nullable=True)  # 占组合权重
+    contribution = Column(String, default="")  # contribute/drag/neutral
+    trades_json = Column(JSON, default=[])  # 当日该标的交易摘要
+    extra = Column(JSON, default={})  # 其他指标(集中度提示等)
+
+    review = relationship("PortfolioDailyReview", back_populates="positions")
