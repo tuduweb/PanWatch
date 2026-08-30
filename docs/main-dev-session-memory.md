@@ -1,6 +1,6 @@
 # main-dev 会话记忆(供下个 session 继续)
 
-日期:2026-08-30(08-31 收尾) · 分支:`main-dev`(本地已收尾,推送待 GitHub 认证) · 基线:main + origin/dev 合并完成
+日期:2026-08-30(08-31 收尾) · 分支:`main-dev`(已推送 origin) · 基线:main + origin/dev 合并完成
 
 ## 已完成
 - **阶段一合并**:26 个冲突全解。数据层保 marketdata 架构,K线/新闻/事件走包内 vendor,dev 的分钟K/分时/雪球 Playwright 探测移植并入;MCP 双网关:`/mcp`(PAT+审计) + `/api/mcp`(JWT/Basic+49工具);PAT 迁移重编号 119→128,dev 119-127 保留,幂等验证过。
@@ -11,6 +11,6 @@
 1. **偶发失败未复现**:全量 pytest 连续 3 轮均为 787 passed / 3 skipped(74.9s / 66.3s / 62.2s)。环境未装 pytest-randomly、测试顺序固定,上次单次失败疑时序/资源类,继续观察;若复现再二分。
 2. **环境已就绪**:pnpm 已安装,NotoSansCJKsc 字体已在 `~/.local/share/fonts`。`pnpm build` ✓(6.95s,仅 chunk>500kB 常规警告)。
 3. **`python server.py` 启动 health 200 复验通过**:注意监听 `:8002`(非 8000),验证后已关闭进程。
-4. 两份计划文档(`main-dev-merge-plan.md`、`main-dev-portfolio-review-plan.md`)已标记完成。`main-dev` 推送被认证阻塞:环境无 gh CLI/credential helper,HTTPS 非交互无法输凭证,SSH 公钥未在 GitHub 注册;待用户推送(`git push -u origin main-dev`)或配置认证后执行。
+4. 两份计划文档(`main-dev-merge-plan.md`、`main-dev-portfolio-review-plan.md`)已标记完成。**`main-dev` 已推送 origin 并设 upstream**(2026-08-31):用户在 GitHub 注册本机 SSH 公钥后,origin 切换为 SSH URL(`git@github.com:tuduweb/PanWatch.git`)完成推送。备注:WSL 内 HTTPS 直连 GitHub 会被 reset,HTTP(S) 走本机代理 `192.168.50.1:7890`;SSH 22 端口直连可用。
 
 验收基线:pytest 787 passed ✓、`pnpm build` ✓、server health 200 ✓ — 全部达成。
