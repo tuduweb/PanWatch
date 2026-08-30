@@ -1,5 +1,7 @@
 # main-dev 合并 dev 到 main 的本地落地方案
 
+> **状态：✅ 已完成（2026-08-31）。** 26 个冲突全解，实施记录见 `main-dev-session-memory.md`。
+
 ## Summary
 
 - 从最新 `origin/main` 新建本地分支 `main-dev`，再执行 `git merge --no-ff origin/dev`。
