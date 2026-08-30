@@ -22,13 +22,14 @@ from sqlalchemy.orm import Session
 
 from src.core.pat import (
     SCOPE_MCP_READ,
+    SCOPE_MCP_WRITE,
     hash_token,
     looks_like_pat,
     verify_pat_hash,
 )
 from src.web.api.chat import READONLY_CHAT_TOOLS, _execute_tool
 from src.web.database import SessionLocal, get_db
-from src.web.models import MCPCallLog, PersonalAccessToken
+from src.web.models import MCPCallLog, PersonalAccessToken, Stock
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -39,6 +40,131 @@ SERVER_INFO = {"name": "PanWatch", "version": "0.1.0"}
 
 # 只读工具白名单(复用 chat 的工具定义,新增工具自动纳入)
 READ_TOOL_NAMES = {t["function"]["name"] for t in READONLY_CHAT_TOOLS}
+
+# ── 阶段二扩展工具:交易导入 / 交易记录 / 持仓复盘 ──────────────────────────
+# 写工具(access=write)要求 PAT 具备 mcp:write scope,全部走本网关的审计日志。
+
+TOOL_SCHEMA_OVERRIDES: list[dict] = [
+    {
+        "name": "trade_imports.preview",
+        "description": "上传交割单/流水(CSV 文本)解析为导入预览,返回 batch_id、行数与 warnings",
+        "access": "write",
+        "risk_level": "medium",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "account_id": {"type": "integer", "description": "导入到哪个账户"},
+                "csv_text": {"type": "string", "description": "CSV 文本内容(含表头)"},
+                "filename": {"type": "string", "description": "文件名(可选,默认 mcp.csv)"},
+            },
+            "required": ["account_id", "csv_text"],
+        },
+    },
+    {
+        "name": "trade_imports.confirm",
+        "description": "确认导入批次:入库 TradeRecord 并回放同步持仓/资金,返回 created/skipped/errors 明细",
+        "access": "write",
+        "risk_level": "medium",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "batch_id": {"type": "string", "description": "preview 返回的批次 ID"},
+            },
+            "required": ["batch_id"],
+        },
+    },
+    {
+        "name": "trade_records.list",
+        "description": "查询交易记录,支持账户/标的/日期区间过滤",
+        "access": "read",
+        "risk_level": "low",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "account_id": {"type": "integer"},
+                "symbol": {"type": "string"},
+                "date_from": {"type": "string", "description": "YYYY-MM-DD"},
+                "date_to": {"type": "string", "description": "YYYY-MM-DD"},
+                "limit": {"type": "integer", "default": 50},
+            },
+        },
+    },
+    {
+        "name": "trade_records.create.batch",
+        "description": "结构化批量写入交易记录(每行 symbol/side/price/quantity/amount/traded_at),回放同步持仓",
+        "access": "write",
+        "risk_level": "medium",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "account_id": {"type": "integer"},
+                "records": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "symbol": {"type": "string"},
+                            "side": {"type": "string", "enum": ["buy", "sell", "dividend", "transfer"]},
+                            "price": {"type": "number"},
+                            "quantity": {"type": "integer"},
+                            "amount": {"type": "number"},
+                            "traded_at": {"type": "string"},
+                            "stock_name": {"type": "string"},
+                        },
+                        "required": ["symbol", "side", "amount", "traded_at"],
+                    },
+                },
+            },
+            "required": ["account_id", "records"],
+        },
+    },
+    {
+        "name": "portfolio_reviews.generate",
+        "description": "生成单日或日期区间持仓复盘(含 AI 摘要),force=true 时重算覆盖",
+        "access": "write",
+        "risk_level": "medium",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "date": {"type": "string", "description": "YYYY-MM-DD,单日"},
+                "date_from": {"type": "string"},
+                "date_to": {"type": "string"},
+                "account_id": {"type": "integer", "description": "缺省=全账户汇总"},
+                "force": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "portfolio_reviews.list",
+        "description": "查询复盘历史列表",
+        "access": "read",
+        "risk_level": "low",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "account_id": {"type": "integer"},
+                "limit": {"type": "integer", "default": 30},
+            },
+        },
+    },
+    {
+        "name": "portfolio_reviews.get",
+        "description": "查询单日复盘详情(含个股截面)",
+        "access": "read",
+        "risk_level": "low",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "date": {"type": "string", "description": "YYYY-MM-DD"},
+                "account_id": {"type": "integer"},
+            },
+            "required": ["date"],
+        },
+    },
+]
+
+EXTENDED_TOOL_NAMES = {t["name"] for t in TOOL_SCHEMA_OVERRIDES}
+WRITE_TOOL_NAMES = {t["name"] for t in TOOL_SCHEMA_OVERRIDES if t["access"] == "write"}
 
 # last_used 写入节流窗口(秒),避免每次 tool call 都写库
 _LAST_USED_THROTTLE_S = 60
@@ -101,6 +227,7 @@ def authenticate_pat(request: Request, db: Session) -> dict:
         "prefix": row.prefix,
         "name": row.name,
         "client_ip": request.client.host if request.client else None,
+        "scopes": sorted(scopes),
     }
 
 
@@ -189,7 +316,7 @@ def prune_mcp_logs(retention_days: int = MCP_LOG_RETENTION_DAYS) -> int:
 
 
 def _mcp_tools() -> list[dict]:
-    """READONLY_CHAT_TOOLS(OpenAI function schema)→ MCP tool 列表。"""
+    """READONLY_CHAT_TOOLS + 阶段二扩展工具(含 access/risk_level 元数据)→ MCP tool 列表。"""
     tools = []
     for t in READONLY_CHAT_TOOLS:
         fn = t["function"]
@@ -198,6 +325,18 @@ def _mcp_tools() -> list[dict]:
                 "name": fn["name"],
                 "description": fn.get("description", ""),
                 "inputSchema": fn.get("parameters", {"type": "object", "properties": {}}),
+                "access": "read",
+                "risk_level": "low",
+            }
+        )
+    for t in TOOL_SCHEMA_OVERRIDES:
+        tools.append(
+            {
+                "name": t["name"],
+                "description": t["description"],
+                "inputSchema": t["inputSchema"],
+                "access": t["access"],
+                "risk_level": t["risk_level"],
             }
         )
     return tools
@@ -213,6 +352,223 @@ def _rpc_error(req_id, code: int, message: str) -> JSONResponse:
     )
 
 
+# ── 阶段二扩展工具执行 ───────────────────────────────────────────────────────
+
+
+def _execute_extended_tool(db: Session, name: str, args: dict) -> str:
+    """阶段二扩展工具(交易导入/交易记录/持仓复盘)的同步执行入口。
+
+    返回 JSON 文本;失败返回 "工具执行出错: ..."(协议层据此标 isError)。
+    """
+    import json as _json
+
+    def _ok(payload) -> str:
+        return _json.dumps(payload, ensure_ascii=False, default=str)
+
+    try:
+        if name == "trade_imports.preview":
+            from src.core.trade_importer import parse_trade_file
+            from src.web.models import TradeImportBatch
+            import uuid as _uuid
+
+            account_id = int(args.get("account_id") or 0)
+            csv_text = str(args.get("csv_text") or "")
+            if not account_id or not csv_text:
+                return "工具执行出错: 缺少 account_id 或 csv_text"
+            filename = str(args.get("filename") or "mcp.csv")
+            parsed = parse_trade_file(csv_text.encode("utf-8"), filename)
+            batch = TradeImportBatch(
+                id=_uuid.uuid4().hex,
+                account_id=account_id,
+                filename=filename,
+                status="preview",
+                rows=parsed["rows"],
+                warnings=parsed["warnings"],
+                stats={},
+            )
+            db.add(batch)
+            db.commit()
+            return _ok(
+                {
+                    "batch_id": batch.id,
+                    "row_count": len(batch.rows or []),
+                    "warnings": batch.warnings or [],
+                    "rows": batch.rows or [],
+                }
+            )
+
+        if name == "trade_imports.confirm":
+            from src.core.trade_importer import confirm_import as _confirm
+            from src.web.models import TradeImportBatch
+
+            batch_id = str(args.get("batch_id") or "")
+            batch = db.query(TradeImportBatch).filter(TradeImportBatch.id == batch_id).first()
+            if batch is None:
+                return "工具执行出错: 批次不存在"
+            if batch.status == "confirmed":
+                return _ok({"batch_id": batch.id, "status": "confirmed", "stats": batch.stats})
+            stats = _confirm(batch, db)
+            return _ok(
+                {
+                    "batch_id": batch.id,
+                    "status": batch.status,
+                    "created": stats.get("created"),
+                    "skipped": stats.get("skipped"),
+                    "updated": stats.get("updated"),
+                    "errors": stats.get("errors"),
+                    "error_details": stats.get("error_details"),
+                    "cash_delta": stats.get("cash_delta"),
+                }
+            )
+
+        if name == "trade_records.list":
+            from src.web.models import TradeRecord
+
+            q = db.query(TradeRecord)
+            if args.get("account_id"):
+                q = q.filter(TradeRecord.account_id == int(args["account_id"]))
+            if args.get("symbol"):
+                q = q.filter(TradeRecord.symbol == str(args["symbol"]).strip())
+            if args.get("date_from"):
+                q = q.filter(TradeRecord.traded_at >= datetime.strptime(str(args["date_from"]), "%Y-%m-%d"))
+            if args.get("date_to"):
+                q = q.filter(TradeRecord.traded_at <= datetime.strptime(str(args["date_to"]) + " 23:59:59", "%Y-%m-%d %H:%M:%S"))
+            limit = min(int(args.get("limit") or 50), 200)
+            rows = q.order_by(TradeRecord.traded_at.desc()).limit(limit).all()
+            return _ok(
+                {
+                    "count": len(rows),
+                    "records": [
+                        {
+                            "id": r.id, "account_id": r.account_id, "symbol": r.symbol,
+                            "market": r.market, "side": r.side, "price": r.price,
+                            "quantity": r.quantity, "amount": r.amount, "fee": r.fee,
+                            "net_amount": r.net_amount, "trade_no": r.trade_no,
+                            "traded_at": str(r.traded_at), "sync_status": r.sync_status,
+                        }
+                        for r in rows
+                    ],
+                }
+            )
+
+        if name == "trade_records.create.batch":
+            from src.core.trade_importer import _ensure_stock, compute_import_id, _replay_position
+            from datetime import datetime as _dt
+            from src.web.models import TradeRecord as _TR
+
+            account_id = int(args.get("account_id") or 0)
+            records = args.get("records") or []
+            if not account_id or not records:
+                return "工具执行出错: 缺少 account_id 或 records"
+            stats = {"created": 0, "skipped": 0, "updated": 0, "errors": 0}
+            touched: set[tuple[str, str]] = set()
+            for idx, rec in enumerate(records):
+                try:
+                    with db.begin_nested():
+                        symbol = str(rec.get("symbol") or "").strip()
+                        market = str(rec.get("market") or ("CN" if symbol.isdigit() and len(symbol) == 6 else "CN"))
+                        traded_at = _dt.strptime(str(rec.get("traded_at")), "%Y-%m-%d %H:%M:%S")
+                        amount = float(rec.get("amount") or 0.0)
+                        row = {
+                            "trade_no": rec.get("trade_no") or "", "order_no": rec.get("order_no") or "",
+                            "traded_at": rec.get("traded_at"), "symbol": symbol,
+                            "side": rec.get("side") or "buy", "amount": amount,
+                        }
+                        import_id = compute_import_id(account_id, row)
+                        exists = (
+                            db.query(_TR)
+                            .filter(_TR.account_id == account_id, _TR.import_id == import_id)
+                            .first()
+                        )
+                        if exists:
+                            stats["skipped"] += 1
+                        else:
+                            stock = _ensure_stock(db, symbol, market, str(rec.get("stock_name") or ""))
+                            record = _TR(
+                                account_id=account_id, symbol=symbol, market=market,
+                                stock_name=str(rec.get("stock_name") or ""),
+                                side=str(rec.get("side") or "buy"),
+                                price=rec.get("price"), quantity=rec.get("quantity"),
+                                amount=amount, fee=float(rec.get("fee") or 0.0),
+                                source="import", import_id=import_id,
+                                traded_at=traded_at, sync_status="synced",
+                            )
+                            db.add(record)
+                            db.flush()
+                            if record.side in ("buy", "sell"):
+                                touched.add((symbol, market))
+                            stats["created"] += 1
+                except Exception as e:  # noqa: BLE001
+                    stats["errors"] += 1
+                    if stats["errors"] <= 5:
+                        stats.setdefault("error_details", []).append(f"第 {idx + 1} 行: {e}")
+            for symbol, market in touched:
+                stock = db.query(Stock).filter(Stock.symbol == symbol, Stock.market == market).first()
+                if stock:
+                    _replay_position(db, account_id, stock)
+            db.commit()
+            return _ok(stats)
+
+        if name == "portfolio_reviews.generate":
+            from datetime import date as _date, datetime as _datetime, timedelta as _timedelta
+            from src.core.portfolio_review import generate_review, serialize_review
+
+            account_id = int(args["account_id"]) if args.get("account_id") else None
+            force = bool(args.get("force"))
+            days: list[_date] = []
+            if args.get("date"):
+                days = [_datetime.strptime(str(args["date"]), "%Y-%m-%d").date()]
+            elif args.get("date_from") and args.get("date_to"):
+                start = _datetime.strptime(str(args["date_from"]), "%Y-%m-%d").date()
+                end = _datetime.strptime(str(args["date_to"]), "%Y-%m-%d").date()
+                if start > end or (end - start).days > 92:
+                    return "工具执行出错: 日期区间无效或超过 92 天"
+                cur = start
+                while cur <= end:
+                    days.append(cur)
+                    cur += _timedelta(days=1)
+            else:
+                days = [_date.today()]
+            results, errors = [], []
+            for day in days:
+                try:
+                    results.append(serialize_review(generate_review(db, day, account_id, force=force)))
+                except Exception as e:  # noqa: BLE001
+                    errors.append({"date": day.isoformat(), "error": str(e)})
+            return _ok({"generated": len(results), "errors": errors, "reviews": results})
+
+        if name == "portfolio_reviews.list":
+            from src.core.portfolio_review import serialize_review
+            from src.web.models import PortfolioDailyReview as _PDR
+
+            q = db.query(_PDR)
+            if args.get("account_id"):
+                q = q.filter(_PDR.account_id == int(args["account_id"]))
+            limit = min(int(args.get("limit") or 30), 200)
+            rows = q.order_by(_PDR.review_date.desc()).limit(limit).all()
+            return _ok({"count": len(rows), "reviews": [serialize_review(r) for r in rows]})
+
+        if name == "portfolio_reviews.get":
+            from datetime import datetime as _datetime
+            from src.core.portfolio_review import serialize_review
+            from src.web.models import PortfolioDailyReview as _PDR
+
+            day = _datetime.strptime(str(args.get("date")), "%Y-%m-%d").date()
+            q = db.query(_PDR).filter(_PDR.review_date == day)
+            if args.get("account_id"):
+                review = q.filter(_PDR.account_id == int(args["account_id"])).first()
+            else:
+                review = q.order_by(_PDR.id.desc()).first()
+            if review is None:
+                return "工具执行出错: 该日暂无复盘"
+            return _ok(serialize_review(review))
+
+        return f"工具执行出错: 未知扩展工具 {name}"
+    except Exception as e:  # noqa: BLE001
+        logger.error(f"扩展工具 {name} 执行失败: {e}")
+        return f"工具执行出错: {e}"
+
+
 async def _handle_tools_call(params: dict, db: Session, pat: dict, req_id) -> JSONResponse:
     import time
 
@@ -220,13 +576,30 @@ async def _handle_tools_call(params: dict, db: Session, pat: dict, req_id) -> JS
     args = params.get("arguments") or {}
     if not name:
         return _rpc_error(req_id, -32602, "缺少工具名 name")
-    if name not in READ_TOOL_NAMES:
+    is_extended = name in EXTENDED_TOOL_NAMES
+    if not is_extended and name not in READ_TOOL_NAMES:
         _write_call_log(pat, str(name), "error", "unknown tool", None, 0, pat.get("client_ip"))
         return _rpc_error(req_id, -32602, f"未知或不允许的工具: {name}")
+
+    # 写工具需要 mcp:write scope(read scope 是 authenticate_pat 的最低要求)
+    if is_extended and name in WRITE_TOOL_NAMES and SCOPE_MCP_WRITE not in set(pat.get("scopes") or []):
+        _write_call_log(
+            pat, str(name), "error", f"PAT 缺少 scope: {SCOPE_MCP_WRITE}", None, 0, pat.get("client_ip")
+        )
+        return _rpc_error(req_id, -32603, f"该工具为写操作,需要 PAT 含 {SCOPE_MCP_WRITE} scope")
 
     start = time.perf_counter()
     err: str | None = None
     try:
+        if is_extended:
+            text = _execute_extended_tool(db, name, args if isinstance(args, dict) else {})
+            is_error = text.startswith("工具执行出错")
+            if is_error:
+                err = text
+            return _rpc_result(
+                req_id,
+                {"content": [{"type": "text", "text": text}], "isError": is_error},
+            )
         text = await _execute_tool(db, name, args if isinstance(args, dict) else {})
         is_error = text.startswith("工具执行出错")
         if is_error:
