@@ -1,5 +1,5 @@
 import { useEffect, useState, useCallback } from 'react'
-import {
+import { Upload,
   Plus, Camera, BarChart3, Pencil, Trash2,
   ChevronLeft, ChevronRight,
   Image as ImageIcon, FileText,
@@ -7,8 +7,11 @@ import {
 import {
   fetchAPI,
   tradeRecordsApi,
+  tradeImportsApi,
   type TradeRecord,
   type TradeStats,
+  type TradeImportPreviewResult,
+  type TradeImportConfirmResult,
 } from '@panwatch/api'
 import { Button } from '@panwatch/base-ui/components/ui/button'
 import { Input } from '@panwatch/base-ui/components/ui/input'
@@ -110,6 +113,7 @@ export default function TradeRecordsPage() {
   // 弹窗
   const [showCreateDialog, setShowCreateDialog] = useState(false)
   const [showImageDialog, setShowImageDialog] = useState(false)
+  const [showImportDialog, setShowImportDialog] = useState(false)
   const [showStatsDialog, setShowStatsDialog] = useState(false)
   const [showEditDialog, setShowEditDialog] = useState(false)
   const [editingRecord, setEditingRecord] = useState<TradeRecord | null>(null)
@@ -385,6 +389,9 @@ export default function TradeRecordsPage() {
           <Button variant="outline" size="sm" onClick={() => { setShowImageDialog(true) }}>
             <Camera className="w-4 h-4 mr-1" /> 图片识别
           </Button>
+          <Button variant="outline" size="sm" onClick={() => { setShowImportDialog(true) }}>
+            <Upload className="w-4 h-4 mr-1" /> 导入交割单
+          </Button>
           <Button size="sm" onClick={() => { resetForm(); setShowCreateDialog(true) }}>
             <Plus className="w-4 h-4 mr-1" /> 手动录入
           </Button>
@@ -644,6 +651,14 @@ export default function TradeRecordsPage() {
         </DialogContent>
       </Dialog>
 
+      {/* 交割单导入弹窗 */}
+      <TradeFileImporter
+        defaultAccountId={filterAccountId ? Number(filterAccountId) : undefined}
+        open={showImportDialog}
+        onOpenChange={setShowImportDialog}
+        onConfirmed={() => { setShowImportDialog(false); loadRecords() }}
+      />
+
       {/* 图片识别弹窗 */}
       <Dialog open={showImageDialog} onOpenChange={setShowImageDialog}>
         <DialogContent className="max-w-2xl">
@@ -757,5 +772,191 @@ export default function TradeRecordsPage() {
         </DialogContent>
       </Dialog>
     </div>
+  )
+}
+
+
+// ──────────────── 交割单/流水文件导入(阶段二) ────────────────
+
+function TradeFileImporter({
+  open,
+  onOpenChange,
+  onConfirmed,
+  defaultAccountId,
+}: {
+  open: boolean
+  onOpenChange: (v: boolean) => void
+  onConfirmed: () => void
+  defaultAccountId?: number
+}) {
+  const { toast } = useToast()
+  const [accountId, setAccountId] = useState<number | ''>(defaultAccountId ?? '')
+  const [accounts, setAccounts] = useState<AccountItem[]>([])
+  const [file, setFile] = useState<File | null>(null)
+  const [preview, setPreview] = useState<TradeImportPreviewResult | null>(null)
+  const [confirmResult, setConfirmResult] = useState<TradeImportConfirmResult | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    if (!open) return
+    setPreview(null)
+    setConfirmResult(null)
+    setFile(null)
+    fetchAPI<AccountItem[]>('/accounts').then(setAccounts).catch(() => {})
+  }, [open])
+
+  const handlePreview = async () => {
+    if (!file) { toast('请先选择 CSV/XLSX 文件', 'error'); return }
+    if (!accountId) { toast('请选择账户', 'error'); return }
+    setBusy(true)
+    try {
+      const result = await tradeImportsApi.preview(file, Number(accountId))
+      setPreview(result)
+      toast(`解析成功 ${result.row_count} 行`, 'success')
+    } catch (err: any) {
+      toast(err instanceof Error ? err.message : '解析失败', 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleConfirm = async () => {
+    if (!preview) return
+    setBusy(true)
+    try {
+      const result = await tradeImportsApi.confirm(preview.id)
+      setConfirmResult(result)
+      toast(`入库 ${result.stats.created} 条,跳过 ${result.stats.skipped} 条`, 'success')
+    } catch (err: any) {
+      toast(err instanceof Error ? err.message : '确认失败', 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-3xl">
+        <DialogHeader>
+          <DialogTitle>导入交割单 / 交易流水</DialogTitle>
+          <DialogDescription>
+            支持 CSV / XLSX(通用中文列名模板)。确认后自动入库交易记录并同步持仓与账户资金;重复导入自动去重。
+          </DialogDescription>
+        </DialogHeader>
+
+        {confirmResult ? (
+          <div className="space-y-4 py-2">
+            <div className="grid grid-cols-4 gap-3 text-center">
+              <div className="border rounded-lg p-3">
+                <div className="text-xs text-muted-foreground">新建</div>
+                <div className="text-xl font-semibold">{confirmResult.stats.created}</div>
+              </div>
+              <div className="border rounded-lg p-3">
+                <div className="text-xs text-muted-foreground">跳过(重复)</div>
+                <div className="text-xl font-semibold">{confirmResult.stats.skipped}</div>
+              </div>
+              <div className="border rounded-lg p-3">
+                <div className="text-xs text-muted-foreground">失败</div>
+                <div className="text-xl font-semibold text-red-600">{confirmResult.stats.errors}</div>
+              </div>
+              <div className="border rounded-lg p-3">
+                <div className="text-xs text-muted-foreground">资金变动</div>
+                <div className="text-lg font-semibold">{(confirmResult.stats.cash_delta ?? 0) >= 0 ? '+' : ''}{(confirmResult.stats.cash_delta ?? 0).toFixed(2)}</div>
+              </div>
+            </div>
+            {(confirmResult.stats.error_details?.length ?? 0) > 0 && (
+              <div className="text-xs text-red-600 space-y-1">
+                {confirmResult.stats.error_details!.map((e, i) => <div key={i}>{e}</div>)}
+              </div>
+            )}
+            <div className="flex justify-end gap-2">
+              <Button variant="outline" onClick={() => { setConfirmResult(null); setPreview(null) }}>继续导入</Button>
+              <Button onClick={onConfirmed}>完成</Button>
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 gap-4">
+              <div>
+                <Label>导入账户</Label>
+                <select
+                  className="w-full mt-1 border rounded-md px-2 py-2 text-sm bg-background"
+                  value={accountId}
+                  onChange={(e) => setAccountId(e.target.value ? Number(e.target.value) : '')}
+                >
+                  <option value="">选择账户…</option>
+                  {accounts.map((a) => (
+                    <option key={a.id} value={a.id}>{a.name}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <Label>文件(CSV / XLSX)</Label>
+                <Input
+                  type="file"
+                  accept=".csv,.xlsx,.xlsm"
+                  className="mt-1"
+                  onChange={(e) => setFile(e.target.files?.[0] ?? null)}
+                />
+              </div>
+            </div>
+
+            {!preview && (
+              <div className="flex justify-end">
+                <Button onClick={handlePreview} disabled={busy || !file || !accountId}>
+                  {busy ? '解析中…' : '解析预览'}
+                </Button>
+              </div>
+            )}
+
+            {preview && (
+              <>
+                {preview.warnings.length > 0 && (
+                  <div className="text-xs text-amber-600 space-y-0.5">
+                    {preview.warnings.map((w, i) => <div key={i}>⚠ {w}</div>)}
+                  </div>
+                )}
+                <div className="border rounded-lg max-h-72 overflow-y-auto">
+                  <table className="w-full text-xs">
+                    <thead className="sticky top-0 bg-muted">
+                      <tr>
+                        <th className="p-2 text-left">代码</th>
+                        <th className="p-2 text-left">名称</th>
+                        <th className="p-2 text-left">方向</th>
+                        <th className="p-2 text-right">价格</th>
+                        <th className="p-2 text-right">数量</th>
+                        <th className="p-2 text-right">金额</th>
+                        <th className="p-2 text-left">时间</th>
+                        <th className="p-2 text-left">提示</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {preview.rows.map((row, i) => (
+                        <tr key={i} className="border-t">
+                          <td className="p-2 font-mono">{row.symbol}</td>
+                          <td className="p-2">{row.stock_name}</td>
+                          <td className="p-2">{SIDE_LABELS[row.side] ?? row.side}</td>
+                          <td className="p-2 text-right">{row.price ?? '--'}</td>
+                          <td className="p-2 text-right">{row.quantity ?? '--'}</td>
+                          <td className="p-2 text-right">{row.amount != null ? formatAmount(row.amount) : '--'}</td>
+                          <td className="p-2">{row.traded_at || '--'}</td>
+                          <td className="p-2 text-amber-600">{row.warnings.join(';')}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <div className="flex justify-end gap-2">
+                  <Button variant="outline" onClick={() => setPreview(null)}>重新选择</Button>
+                  <Button onClick={handleConfirm} disabled={busy}>
+                    {busy ? '入库中…' : `确认入库 ${preview.row_count} 行`}
+                  </Button>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+      </DialogContent>
+    </Dialog>
   )
 }

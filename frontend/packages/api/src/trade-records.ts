@@ -185,3 +185,72 @@ export const tradeRecordsApi = {
     return fetchAPI<TradeStats>(`/trade-records/stats${query ? `?${query}` : ''}`)
   },
 }
+
+// ──────────────── 交割单/流水导入(阶段二) ────────────────
+
+export interface TradeImportRow {
+  symbol: string
+  stock_name: string
+  side: string
+  price: number | null
+  quantity: number | null
+  gross_amount: number | null
+  net_amount: number | null
+  amount: number | null
+  commission: number
+  stamp_tax: number
+  transfer_fee: number
+  other_fee: number
+  traded_at: string
+  settlement_date: string
+  currency: string
+  trade_no: string
+  order_no: string
+  warnings: string[]
+}
+
+export interface TradeImportPreviewResult {
+  id: string
+  account_id: number
+  filename: string
+  status: string
+  warnings: string[]
+  row_count: number
+  rows: TradeImportRow[]
+}
+
+export interface TradeImportConfirmResult {
+  id: string
+  status: string
+  stats: {
+    created: number
+    skipped: number
+    updated: number
+    errors: number
+    cash_delta?: number
+    error_details?: string[]
+  }
+}
+
+export const tradeImportsApi = {
+  /** 上传 CSV/XLSX 交割单/流水,返回解析预览批次(未入库) */
+  async preview(file: File, accountId: number, profile = 'generic_cn'): Promise<TradeImportPreviewResult> {
+    const formData = new FormData()
+    formData.append('file', file)
+    formData.append('account_id', String(accountId))
+    formData.append('profile', profile)
+    return fetchFormData<TradeImportPreviewResult>('/trade-imports/preview', formData, { timeoutMs: 120000 })
+  },
+  async confirm(batchId: string, syncPositions = true): Promise<TradeImportConfirmResult> {
+    return fetchAPI<TradeImportConfirmResult>(`/trade-imports/${batchId}/confirm`, {
+      method: 'POST',
+      body: JSON.stringify({ sync_positions: syncPositions }),
+    })
+  },
+  async getBatch(batchId: string): Promise<TradeImportPreviewResult> {
+    return fetchAPI<TradeImportPreviewResult>(`/trade-imports/${batchId}`)
+  },
+  async discard(batchId: string): Promise<{ id: string; status: string }> {
+    return fetchAPI(`/trade-imports/${batchId}`, { method: 'DELETE' })
+  },
+}
